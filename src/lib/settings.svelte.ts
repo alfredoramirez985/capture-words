@@ -6,14 +6,24 @@ export interface Session {
   created_at: string;
 }
 
+export type TranslationProvider = "gemini" | "claude";
+
 interface Settings {
   captureDelaySeconds: number;
   activeSession: Session | null;
+  translationProvider: TranslationProvider;
   geminiToken: string;
+  claudeToken: string;
 }
 
 export const appSettings: Settings = $state({
   captureDelaySeconds: 10,
   activeSession: null,
-  geminiToken: ""
+  translationProvider: "gemini",
+  geminiToken: "",
+  claudeToken: ""
 });
+
+export function activeApiKey(): string {
+  return appSettings.translationProvider === "claude" ? appSettings.claudeToken : appSettings.geminiToken;
+}

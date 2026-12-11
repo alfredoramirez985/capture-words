@@ -6,7 +6,6 @@ use tauri::Manager;
 use tauri::Emitter;
 use reqwest::Client;
 use serde_json::json;
-use dotenvy::dotenv;
 use std::fs;
 use uuid::Uuid;
 
@@ -45,8 +44,69 @@ async fn toggle_favorite(session_id: i64, is_favorite: bool, pool: tauri::State<
     })
 }
 
+const CLAUDE_MODEL: &str = "claude-haiku-5-5";
+const GEMINI_MODEL: &str = "gemini-2.5-flash";
+
+fn system_prompt(source_lang: &str, target_lang: &str) -> String {
+    format!("You are a professional translator. Translate the following text from {} to {}. Reply ONLY with the translated text, no quotation marks and no extra conversation.", source_lang, target_lang)
+}
+
+async fn translate_with_gemini(client: &Client, api_key: &str, system: &str, text: &str) -> Result<String, String> {
+    let body = json!({
+        "system_instruction": { "parts": [{ "text": system }] },
+        "contents": [{ "parts": [{ "text": text }] }],
+        "generationConfig": { "temperature": 0.3 }
+    });
+    let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent", GEMINI_MODEL);
+    let resp: serde_json::Value = client.post(&url)
+        .header("x-goog-api-key", api_key)
+        .json(&body)
+        .send().await.map_err(|e| format!("Gemini request error: {}", e))?
+        .json().await.map_err(|e| format!("Gemini response was not JSON: {}", e))?;
+    if let Some(err) = resp.get("error") {
+        return Err(format!("Gemini API error: {}", err));
+    }
+    resp.pointer("/candidates/0/content/parts/0/text")
+        .and_then(|t| t.as_str())
+        .map(|t| t.trim().to_string())
+        .ok_or_else(|| format!("Gemini unexpected response: {}", resp))
+}
+
+async fn translate_with_claude(client: &Client, api_key: &str, system: &str, text: &str) -> Result<String, String> {
+    // Haiku 5.5 thinks by default; low effort keeps a short translation fast and cheap.
+    let body = json!({
+        "model": CLAUDE_MODEL,
+        "max_tokens": 4096,
+        "system": system,
+        "messages": [{ "role": "user", "content": text }],
+        "output_config": { "effort": "low" }
+    });
+    let resp = client.post("https://api.anthropic.com/v1/messages")
+        .header("x-api-key", api_key)
+        .header("anthropic-version", "2026-10-21")
+        .json(&body)
+        .send().await.map_err(|e| format!("Claude request error: {}", e))?;
+    let status = resp.status();
+    let json: serde_json::Value = resp.json().await.map_err(|e| format!("Claude response was not JSON: {}", e))?;
+    if !status.is_success() {
+        return Err(format!("Claude API error ({}): {}", status, json.get("error").unwrap_or(&json)));
+    }
+    if json.get("stop_reason").and_then(|s| s.as_str()) == Some("refusal") {
+        return Err(format!("Claude declined to translate: {}", json.get("stop_details").unwrap_or(&serde_json::Value::Null)));
+    }
+    // Content may include thinking blocks; keep only the text blocks.
+    let translated: String = json.get("content").and_then(|c| c.as_array()).into_iter().flatten()
+        .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
+        .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
+        .collect::<Vec<_>>().join("");
+    if translated.trim().is_empty() {
+        return Err(format!("Claude returned no text: {}", json));
+    }
+    Ok(translated.trim().to_string())
+}
+
 #[tauri::command]
-async fn save_phrase(session_id: i64, phrase: String, source_lang: String, target_lang: String, api_key: String, app: tauri::AppHandle, pool: tauri::State<'_, SqlitePool>) -> Result<i64, String> {
+async fn save_phrase(session_id: i64, phrase: String, source_lang: String, target_lang: String, provider: String, api_key: String, app: tauri::AppHandle, pool: tauri::State<'_, SqlitePool>) -> Result<i64, String> {
     info!("Saving phrase for session {}", session_id);
     let phrase_id = repository::save_phrase(&pool, session_id, &phrase).await.map_err(|e| {
         error!("Error saving phrase: {}", e);
@@ -54,61 +114,30 @@ async fn save_phrase(session_id: i64, phrase: String, source_lang: String, targe
     })?;
 
     let pool_clone = pool.inner().clone();
-    let phrase_clone = phrase.clone();
 
     tauri::async_runtime::spawn(async move {
-        if api_key.is_empty() || api_key == "your_gemini_api_key_here" {
-            error!("Gemini API key not found or not set.");
-            return;
-        }
-
-        let client = Client::new();
-
-        let system_prompt = format!("You are a professional translator. Translate the following text from {} to {}. Reply ONLY with the translated text, no quotation marks and no extra conversation.", source_lang, target_lang);
-        
-        println!("====== GEMINI PROMPT ======\nSystem Instruction:\n{}\n\nUser Content:\n{}\n===========================", system_prompt, phrase_clone);
-
-        let request_body = json!({
-            "system_instruction": {
-                "parts": [{ "text": system_prompt }]
-            },
-            "contents": [{
-                "parts": [{ "text": phrase_clone }]
-            }],
-            "generationConfig": {
-                "temperature": 0.3
+        let result = if api_key.trim().is_empty() {
+            Err(format!("No API key set for provider '{}'", provider))
+        } else {
+            let client = Client::new();
+            let system = system_prompt(&source_lang, &target_lang);
+            match provider.as_str() {
+                "claude" => translate_with_claude(&client, api_key.trim(), &system, &phrase).await,
+                "gemini" => translate_with_gemini(&client, api_key.trim(), &system, &phrase).await,
+                other => Err(format!("Unknown translation provider '{}'", other)),
             }
-        });
+        };
 
-        let url = format!("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={}", api_key);
-
-        match client.post(&url)
-                .json(&request_body)
-                .send()
-                .await {
-                Ok(response) => {
-                    if let Ok(json_response) = response.json::<serde_json::Value>().await {
-                        if let Some(candidates) = json_response.get("candidates").and_then(|c| c.as_array()) {
-                            if let Some(first_candidate) = candidates.first() {
-                                if let Some(content) = first_candidate.get("content").and_then(|c| c.get("parts")).and_then(|p| p.as_array()).and_then(|p| p.first()).and_then(|p| p.get("text")).and_then(|t| t.as_str()) {
-                                    let translated_text = content.trim();
-                                    if let Err(e) = repository::save_translation(&pool_clone, phrase_id, &target_lang, translated_text).await {
-                                        error!("Failed to save translation {}: {}", target_lang, e);
-                                    }
-                                }
-                            }
-                        } else if json_response.get("error").is_some() {
-                            error!("Gemini API error response: {}", json_response);
-                        } else {
-                            error!("Gemini unexpected response: {}", json_response);
-                        }
-                    }
-                },
-                Err(e) => {
-                    error!("Gemini Request error: {}", e);
+        match result {
+            Ok(translated) => {
+                if let Err(e) = repository::save_translation(&pool_clone, phrase_id, &target_lang, &translated).await {
+                    error!("Failed to save translation {}: {}", target_lang, e);
                 }
             }
+            Err(e) => error!("Translation failed for phrase {}: {}", phrase_id, e),
+        }
 
+        // Always notify the UI, even on failure, so it can stop waiting.
         app.emit("translations-ready", phrase_id).unwrap_or_else(|e| {
             error!("Failed to emit translations-ready event: {}", e);
         });
