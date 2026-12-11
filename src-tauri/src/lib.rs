@@ -64,6 +64,11 @@ async fn translate_with_gemini(client: &Client, api_key: &str, system: &str, tex
         .json(&body)
         .send().await.map_err(|e| format!("Gemini request error: {}", e))?
         .json().await.map_err(|e| format!("Gemini response was not JSON: {}", e))?;
+    parse_gemini_response(&resp)
+}
+
+/// Extracts the translated text from a Gemini generateContent response body.
+fn parse_gemini_response(resp: &serde_json::Value) -> Result<String, String> {
     if let Some(err) = resp.get("error") {
         return Err(format!("Gemini API error: {}", err));
     }
@@ -87,10 +92,15 @@ async fn translate_with_claude(client: &Client, api_key: &str, system: &str, tex
         .header("anthropic-version", "2026-10-21")
         .json(&body)
         .send().await.map_err(|e| format!("Claude request error: {}", e))?;
-    let status = resp.status();
+    let status = resp.status().as_u16();
     let json: serde_json::Value = resp.json().await.map_err(|e| format!("Claude response was not JSON: {}", e))?;
-    if !status.is_success() {
-        return Err(format!("Claude API error ({}): {}", status, json.get("error").unwrap_or(&json)));
+    parse_claude_response(status, &json)
+}
+
+/// Extracts the translated text from a Claude Messages API response (HTTP status + body).
+fn parse_claude_response(status: u16, json: &serde_json::Value) -> Result<String, String> {
+    if !(200..300).contains(&status) {
+        return Err(format!("Claude API error ({}): {}", status, json.get("error").unwrap_or(json)));
     }
     if json.get("stop_reason").and_then(|s| s.as_str()) == Some("refusal") {
         return Err(format!("Claude declined to translate: {}", json.get("stop_details").unwrap_or(&serde_json::Value::Null)));
@@ -218,4 +228,82 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![create_session, get_sessions, save_phrase, get_phrases, toggle_favorite, get_user_guid, get_settings, save_settings])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn system_prompt_names_both_languages() {
+        let p = system_prompt("ES", "EN-US");
+        assert!(p.contains("from ES to EN-US"));
+    }
+
+    #[test]
+    fn gemini_returns_trimmed_text() {
+        let resp = json!({"candidates": [{"content": {"parts": [{"text": "  Hello world \n"}]}}]});
+        assert_eq!(parse_gemini_response(&resp).unwrap(), "Hello world");
+    }
+
+    #[test]
+    fn gemini_reports_api_error() {
+        let resp = json!({"error": {"code": 400, "message": "API key not valid"}});
+        let err = parse_gemini_response(&resp).unwrap_err();
+        assert!(err.starts_with("Gemini API error"), "{err}");
+    }
+
+    #[test]
+    fn gemini_reports_unexpected_shape() {
+        let err = parse_gemini_response(&json!({"candidates": []})).unwrap_err();
+        assert!(err.starts_with("Gemini unexpected response"), "{err}");
+    }
+
+    #[test]
+    fn claude_returns_text_and_skips_thinking_blocks() {
+        let resp = json!({
+            "stop_reason": "end_turn",
+            "content": [
+                {"type": "thinking", "thinking": ""},
+                {"type": "text", "text": " Good morning "}
+            ]
+        });
+        assert_eq!(parse_claude_response(200, &resp).unwrap(), "Good morning");
+    }
+
+    #[test]
+    fn claude_joins_multiple_text_blocks() {
+        let resp = json!({"content": [{"type": "text", "text": "Good "}, {"type": "text", "text": "night"}]});
+        assert_eq!(parse_claude_response(200, &resp).unwrap(), "Good night");
+    }
+
+    #[test]
+    fn claude_reports_http_error() {
+        let resp = json!({"type": "error", "error": {"type": "authentication_error", "message": "invalid x-api-key"}});
+        let err = parse_claude_response(401, &resp).unwrap_err();
+        assert!(err.contains("401") && err.contains("authentication_error"), "{err}");
+    }
+
+    #[test]
+    fn claude_reports_refusal() {
+        let resp = json!({"stop_reason": "refusal", "stop_details": {"type": "refusal", "category": "cyber"}, "content": []});
+        let err = parse_claude_response(200, &resp).unwrap_err();
+        assert!(err.starts_with("Claude declined"), "{err}");
+    }
+
+    #[test]
+    fn claude_reports_empty_text() {
+        let resp = json!({"stop_reason": "end_turn", "content": [{"type": "thinking", "thinking": ""}]});
+        let err = parse_claude_response(200, &resp).unwrap_err();
+        assert!(err.starts_with("Claude returned no text"), "{err}");
+    }
+
+    #[test]
+    fn only_known_setting_keys_are_allowed() {
+        for key in ["captureDelaySeconds", "translationProvider", "geminiToken", "claudeToken"] {
+            assert!(SETTING_KEYS.contains(&key));
+        }
+        assert!(!SETTING_KEYS.contains(&"somethingElse"));
+    }
 }
