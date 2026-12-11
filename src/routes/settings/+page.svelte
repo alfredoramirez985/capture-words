@@ -1,6 +1,19 @@
 <script lang="ts">
   import { appSettings } from "$lib/settings.svelte";
   import { goto } from "$app/navigation";
+  import { invoke } from "@tauri-apps/api/core";
+  import { onMount } from "svelte";
+
+  // "keyring" or "database"; empty until known.
+  let secretStorage = $state("");
+
+  onMount(async () => {
+    try {
+      secretStorage = await invoke("get_secret_storage");
+    } catch {
+      secretStorage = "";
+    }
+  });
 </script>
 
 <main class="container">
@@ -31,6 +44,15 @@
     </div>
   {/if}
 
+  {#if secretStorage === "keyring"}
+    <p class="storage-note">🔒 API keys are stored in your system keyring.</p>
+  {:else if secretStorage === "database"}
+    <p class="storage-note warning">
+      ⚠️ No system keyring was found, so API keys are saved unencrypted in the app's database.
+      Install GNOME Keyring or enable KWallet to store them securely.
+    </p>
+  {/if}
+
   <div class="row" style="margin-top: 20px; justify-content: center; display: flex;">
     <button type="button" onclick={() => goto('/')}>Back to Capture</button>
   </div>
@@ -47,5 +69,15 @@
 }
 h2 {
   text-align: center;
+}
+.storage-note {
+  max-width: 460px;
+  margin: 0 auto;
+  font-size: 0.9em;
+  opacity: 0.8;
+}
+.storage-note.warning {
+  color: #fbbf24;
+  opacity: 1;
 }
 </style>

@@ -1,5 +1,6 @@
 mod db;
 mod repository;
+mod secrets;
 
 use sqlx::SqlitePool;
 use tauri::Manager;
@@ -165,31 +166,26 @@ async fn get_phrases(session_id: i64, pool: tauri::State<'_, SqlitePool>) -> Res
     })
 }
 
-/// Settings the frontend may persist. Anything else is rejected.
-const SETTING_KEYS: &[&str] = &["captureDelaySeconds", "translationProvider", "geminiToken", "claudeToken"];
-
 #[tauri::command]
 async fn get_settings(pool: tauri::State<'_, SqlitePool>) -> Result<HashMap<String, String>, String> {
-    repository::get_settings(&pool).await
-        .map(|rows| rows.into_iter().collect())
-        .map_err(|e| {
-            error!("Error loading settings: {}", e);
-            e.to_string()
-        })
+    secrets::load_settings(&pool, &secrets::KeyringStore).await.map_err(|e| {
+        error!("Error loading settings: {}", e);
+        e
+    })
 }
 
 #[tauri::command]
 async fn save_settings(values: HashMap<String, String>, pool: tauri::State<'_, SqlitePool>) -> Result<(), String> {
-    for (key, value) in values.iter() {
-        if !SETTING_KEYS.contains(&key.as_str()) {
-            return Err(format!("Unknown setting '{}'", key));
-        }
-        repository::set_setting(&pool, key, value).await.map_err(|e| {
-            error!("Error saving setting {}: {}", key, e);
-            e.to_string()
-        })?;
-    }
-    Ok(())
+    secrets::save_settings(&pool, &secrets::KeyringStore, &values).await.map_err(|e| {
+        error!("Error saving settings: {}", e);
+        e
+    })
+}
+
+/// "keyring" when API keys are stored in the OS keyring, "database" when it is unavailable.
+#[tauri::command]
+fn get_secret_storage() -> &'static str {
+    secrets::storage_kind(&secrets::KeyringStore)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -202,6 +198,9 @@ pub fn run() {
             let pool = tauri::async_runtime::block_on(async {
                 db::init(app_data_dir).await.expect("Failed to initialize database")
             });
+            if let Err(e) = tauri::async_runtime::block_on(secrets::migrate_plaintext_secrets(&pool, &secrets::KeyringStore)) {
+                error!("Could not move API keys to the keyring; they stay in the database for now: {}", e);
+            }
             app.manage(pool);
 
             if let Ok(home) = app.path().home_dir() {
@@ -225,7 +224,7 @@ pub fn run() {
 
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![create_session, get_sessions, save_phrase, get_phrases, toggle_favorite, get_user_guid, get_settings, save_settings])
+        .invoke_handler(tauri::generate_handler![create_session, get_sessions, save_phrase, get_phrases, toggle_favorite, get_user_guid, get_settings, save_settings, get_secret_storage])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
@@ -299,11 +298,4 @@ mod tests {
         assert!(err.starts_with("Claude returned no text"), "{err}");
     }
 
-    #[test]
-    fn only_known_setting_keys_are_allowed() {
-        for key in ["captureDelaySeconds", "translationProvider", "geminiToken", "claudeToken"] {
-            assert!(SETTING_KEYS.contains(&key));
-        }
-        assert!(!SETTING_KEYS.contains(&"somethingElse"));
-    }
 }
