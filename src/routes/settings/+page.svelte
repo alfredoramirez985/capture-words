@@ -54,7 +54,7 @@
   {/if}
 
   <div class="row" style="margin-top: 20px; justify-content: center; display: flex;">
-    <button type="button" onclick={() => goto('/')}>Back to Capture</button>
+    <button type="button" onclick={() => goto('/')}>&larr; Back to Home</button>
   </div>
 </main>
 
