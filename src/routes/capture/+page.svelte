@@ -3,6 +3,7 @@
   import { listen } from "@tauri-apps/api/event";
   import { onMount, onDestroy } from "svelte";
   import { appSettings, activeApiKey } from "$lib/settings.svelte";
+  import { createCapturer } from "$lib/capture";
   import { goto } from "$app/navigation";
   import { fly, fade } from "svelte/transition";
   import { error as logError, info } from "@tauri-apps/plugin-log";
@@ -12,7 +13,6 @@
 
   let phrase = $state("");
   let savedPhrases: Array<PhraseWithTranslations> = $state([]);
-  let typingTimer: ReturnType<typeof setTimeout> | null = null;
   let unlisten: () => void;
   
   let sourceLang = $state("ES");
@@ -31,6 +31,8 @@
 
   onDestroy(() => {
     if (unlisten) unlisten();
+    // Without this, a pending countdown would still save after leaving the page.
+    capturer.cancel();
   });
 
   async function loadPhrases() {
@@ -43,44 +45,39 @@
     }
   }
 
+  const capturer = createCapturer({
+    delayMs: () => appSettings.captureDelaySeconds * 1000,
+    save: async (text) => {
+      if (!appSettings.activeSession) return;
+      try {
+        await invoke("save_phrase", {
+          sessionId: appSettings.activeSession.id,
+          phrase: text,
+          sourceLang,
+          targetLang,
+          provider: appSettings.translationProvider,
+          apiKey: activeApiKey()
+        });
+        info(`Successfully captured phrase`);
+        // Clear the input only if the user hasn't started typing something new meanwhile.
+        if (phrase.trim() === text) phrase = "";
+        await loadPhrases();
+      } catch (err) {
+        logError(`Failed to save phrase: ${err}`);
+        console.error("Failed to save phrase:", err);
+      }
+    }
+  });
+
   function handleKeyDown(event: KeyboardEvent) {
     if (event.key === 'Enter') {
       event.preventDefault();
-      capturePhrase();
+      capturer.flush(phrase);
     }
   }
 
   function handleTyping() {
-    if (typingTimer) clearTimeout(typingTimer);
-    if (phrase && appSettings.activeSession) {
-      typingTimer = setTimeout(() => {
-        capturePhrase();
-      }, appSettings.captureDelaySeconds * 1000);
-    }
-  }
-
-  async function capturePhrase() {
-    if (!phrase || !appSettings.activeSession) return;
-    try {
-      await invoke("save_phrase", { 
-        sessionId: appSettings.activeSession.id, 
-        phrase,
-        sourceLang,
-        targetLang,
-        provider: appSettings.translationProvider,
-        apiKey: activeApiKey()
-      });
-      info(`Successfully captured phrase`);
-      await loadPhrases();
-      phrase = "";
-      if (typingTimer) {
-        clearTimeout(typingTimer);
-        typingTimer = null;
-      }
-    } catch (err) {
-      logError(`Failed to save phrase: ${err}`);
-      console.error("Failed to save phrase:", err);
-    }
+    capturer.schedule(phrase);
   }
 
   function goBack() {

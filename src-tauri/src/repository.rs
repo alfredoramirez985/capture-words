@@ -77,13 +77,21 @@ pub async fn toggle_favorite_session(pool: &SqlitePool, session_id: i64, is_favo
 }
 
 pub async fn save_phrase(pool: &SqlitePool, session_id: i64, phrase: &str) -> Result<i64, sqlx::Error> {
+    let mut tx = pool.begin().await?;
     let result = sqlx::query(
         "INSERT INTO phrases (session_id, phrase) VALUES (?, ?)"
     )
     .bind(session_id)
     .bind(phrase)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+
+    // Mark the session as active now, so "recent" ordering follows activity.
+    sqlx::query("UPDATE sessions SET updated_at = CURRENT_TIMESTAMP WHERE id = ?")
+        .bind(session_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
 
     Ok(result.last_insert_rowid())
 }
@@ -223,6 +231,23 @@ mod tests {
         save_phrase(&pool, a, "uno").await.unwrap();
         assert_eq!(get_phrases_with_translations(&pool, a).await.unwrap().len(), 1);
         assert!(get_phrases_with_translations(&pool, b).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn saving_a_phrase_marks_the_session_as_recently_active() {
+        let pool = test_pool().await;
+        let old = create_session(&pool, "Old", None, None, None).await.unwrap();
+        let new = create_session(&pool, "New", None, None, None).await.unwrap();
+        sqlx::query("UPDATE sessions SET updated_at = '2000-01-01 00:00:00'")
+            .execute(&pool).await.unwrap();
+
+        save_phrase(&pool, old, "hola").await.unwrap();
+
+        let sessions = get_sessions(&pool).await.unwrap();
+        assert_eq!(sessions[0].id, old, "the session with the newest phrase comes first");
+        assert_ne!(sessions[0].updated_at, "2000-01-01 00:00:00");
+        let untouched = sessions.iter().find(|s| s.id == new).unwrap();
+        assert_eq!(untouched.updated_at, "2000-01-01 00:00:00");
     }
 
     #[tokio::test]
