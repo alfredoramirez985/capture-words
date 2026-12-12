@@ -6,6 +6,7 @@ use tauri::Manager;
 use tauri::Emitter;
 use reqwest::Client;
 use serde_json::json;
+use std::collections::HashMap;
 use std::fs;
 use uuid::Uuid;
 
@@ -154,6 +155,33 @@ async fn get_phrases(session_id: i64, pool: tauri::State<'_, SqlitePool>) -> Res
     })
 }
 
+/// Settings the frontend may persist. Anything else is rejected.
+const SETTING_KEYS: &[&str] = &["captureDelaySeconds", "translationProvider", "geminiToken", "claudeToken"];
+
+#[tauri::command]
+async fn get_settings(pool: tauri::State<'_, SqlitePool>) -> Result<HashMap<String, String>, String> {
+    repository::get_settings(&pool).await
+        .map(|rows| rows.into_iter().collect())
+        .map_err(|e| {
+            error!("Error loading settings: {}", e);
+            e.to_string()
+        })
+}
+
+#[tauri::command]
+async fn save_settings(values: HashMap<String, String>, pool: tauri::State<'_, SqlitePool>) -> Result<(), String> {
+    for (key, value) in values.iter() {
+        if !SETTING_KEYS.contains(&key.as_str()) {
+            return Err(format!("Unknown setting '{}'", key));
+        }
+        repository::set_setting(&pool, key, value).await.map_err(|e| {
+            error!("Error saving setting {}: {}", key, e);
+            e.to_string()
+        })?;
+    }
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -187,7 +215,7 @@ pub fn run() {
 
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![create_session, get_sessions, save_phrase, get_phrases, toggle_favorite, get_user_guid])
+        .invoke_handler(tauri::generate_handler![create_session, get_sessions, save_phrase, get_phrases, toggle_favorite, get_user_guid, get_settings, save_settings])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
