@@ -33,6 +33,22 @@ async fn get_sessions(pool: tauri::State<'_, SqlitePool>) -> Result<Vec<reposito
 }
 
 #[tauri::command]
+async fn get_last_session(pool: tauri::State<'_, SqlitePool>) -> Result<Option<repository::Session>, String> {
+    repository::get_last_session(&pool).await.map_err(|e| {
+        error!("Error getting last session: {}", e);
+        e.to_string()
+    })
+}
+
+#[tauri::command]
+async fn set_last_session(session_id: i64, pool: tauri::State<'_, SqlitePool>) -> Result<(), String> {
+    repository::set_last_session(&pool, session_id).await.map_err(|e| {
+        error!("Error saving last session: {}", e);
+        e.to_string()
+    })
+}
+
+#[tauri::command]
 fn get_user_guid(guid: tauri::State<'_, String>) -> String {
     guid.inner().clone()
 }
@@ -224,7 +240,7 @@ pub fn run() {
 
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![create_session, get_sessions, save_phrase, get_phrases, toggle_favorite, get_user_guid, get_settings, save_settings, get_secret_storage])
+        .invoke_handler(tauri::generate_handler![create_session, get_sessions, save_phrase, get_phrases, toggle_favorite, get_user_guid, get_settings, save_settings, get_secret_storage, get_last_session, set_last_session])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

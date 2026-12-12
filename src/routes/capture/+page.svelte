@@ -22,6 +22,9 @@
     if (!appSettings.activeSession) {
       goto('/');
     } else {
+      // Remember this session for "Continue With the Last Session".
+      invoke("set_last_session", { sessionId: appSettings.activeSession.id })
+        .catch((err) => logError(`Failed to save last session: ${err}`));
       await loadPhrases();
       unlisten = await listen('translations-ready', () => {
         loadPhrases();
