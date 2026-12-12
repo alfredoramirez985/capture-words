@@ -2,7 +2,7 @@
   import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
   import { onMount, onDestroy } from "svelte";
-  import { appSettings } from "$lib/settings.svelte";
+  import { appSettings, activeApiKey } from "$lib/settings.svelte";
   import { goto } from "$app/navigation";
   import { fly, fade } from "svelte/transition";
   import { error as logError, info } from "@tauri-apps/plugin-log";
@@ -67,7 +67,8 @@
         phrase,
         sourceLang,
         targetLang,
-        apiKey: appSettings.geminiToken
+        provider: appSettings.translationProvider,
+        apiKey: activeApiKey()
       });
       info(`Successfully captured phrase`);
       await loadPhrases();
