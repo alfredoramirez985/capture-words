@@ -8,6 +8,21 @@
 
   let newSessionName = $state("");
   let newSessionDesc = $state("");
+  let lastSession: Session | null = $state(null);
+
+  onMount(async () => {
+    try {
+      lastSession = await invoke("get_last_session");
+    } catch (err) {
+      logError(`Failed to load last session: ${err}`);
+    }
+  });
+
+  function continueLastSession() {
+    if (!lastSession) return;
+    appSettings.activeSession = lastSession;
+    goto('/capture');
+  }
 
   async function createNewSession(event: Event) {
     event.preventDefault();
@@ -49,6 +64,15 @@
   
   <h1>Capture Words</h1>
   <p>Create a session to start capturing phrases.</p>
+
+  {#if lastSession}
+    <div class="continue">
+      <button type="button" class="continue-btn" onclick={continueLastSession}>
+        Continue With the Last Session
+      </button>
+      <small class="continue-name">{lastSession.name}</small>
+    </div>
+  {/if}
   
   <hr style="margin: 30px auto; width: 50%; border-color: #ddd;" />
 
@@ -79,6 +103,20 @@
   flex-direction: column;
   justify-content: center;
   text-align: center;
+}
+.continue {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  margin-top: 20px;
+}
+.continue-btn {
+  font-size: 1.1em;
+  padding: 0.8em 1.6em;
+}
+.continue-name {
+  opacity: 0.7;
 }
 .row {
   display: flex;

@@ -67,6 +67,41 @@ pub async fn get_sessions(pool: &SqlitePool) -> Result<Vec<Session>, sqlx::Error
     Ok(sessions)
 }
 
+const SESSION_COLUMNS: &str = "id, name, description, init_page, finish_page, created_at, updated_at, is_favorite";
+
+/// Settings key holding the id of the session last opened for capturing.
+pub const LAST_SESSION_KEY: &str = "lastSessionId";
+
+pub async fn get_session(pool: &SqlitePool, id: i64) -> Result<Option<Session>, sqlx::Error> {
+    sqlx::query_as::<_, Session>(&format!("SELECT {} FROM sessions WHERE id = ?", SESSION_COLUMNS))
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}
+
+pub async fn set_last_session(pool: &SqlitePool, session_id: i64) -> Result<(), sqlx::Error> {
+    set_setting(pool, LAST_SESSION_KEY, &session_id.to_string()).await
+}
+
+/// The session last opened for capturing. If none was recorded, or it no longer exists,
+/// falls back to the most recently active session. None only when there are no sessions.
+pub async fn get_last_session(pool: &SqlitePool) -> Result<Option<Session>, sqlx::Error> {
+    let stored: Option<(String,)> = sqlx::query_as("SELECT value FROM settings WHERE key = ?")
+        .bind(LAST_SESSION_KEY)
+        .fetch_optional(pool)
+        .await?;
+    if let Some(id) = stored.and_then(|(v,)| v.parse::<i64>().ok()) {
+        if let Some(session) = get_session(pool, id).await? {
+            return Ok(Some(session));
+        }
+    }
+    sqlx::query_as::<_, Session>(&format!(
+        "SELECT {} FROM sessions ORDER BY updated_at DESC, id DESC LIMIT 1", SESSION_COLUMNS
+    ))
+    .fetch_optional(pool)
+    .await
+}
+
 pub async fn toggle_favorite_session(pool: &SqlitePool, session_id: i64, is_favorite: bool) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE sessions SET is_favorite = ? WHERE id = ?")
         .bind(is_favorite)
@@ -248,6 +283,45 @@ mod tests {
         assert_ne!(sessions[0].updated_at, "2000-01-01 00:00:00");
         let untouched = sessions.iter().find(|s| s.id == new).unwrap();
         assert_eq!(untouched.updated_at, "2000-01-01 00:00:00");
+    }
+
+    #[tokio::test]
+    async fn last_session_is_the_one_last_opened() {
+        let pool = test_pool().await;
+        let a = create_session(&pool, "A", None, None, None).await.unwrap();
+        let b = create_session(&pool, "B", None, None, None).await.unwrap();
+        save_phrase(&pool, b, "más reciente").await.unwrap();
+
+        set_last_session(&pool, a).await.unwrap();
+        assert_eq!(get_last_session(&pool).await.unwrap().unwrap().id, a);
+    }
+
+    #[tokio::test]
+    async fn last_session_falls_back_to_most_recently_active() {
+        let pool = test_pool().await;
+        let a = create_session(&pool, "A", None, None, None).await.unwrap();
+        let b = create_session(&pool, "B", None, None, None).await.unwrap();
+        sqlx::query("UPDATE sessions SET updated_at = '2000-01-01 00:00:00'").execute(&pool).await.unwrap();
+        save_phrase(&pool, a, "hola").await.unwrap();
+
+        // Nothing recorded yet.
+        assert_eq!(get_last_session(&pool).await.unwrap().unwrap().id, a);
+
+        // Recorded session no longer exists.
+        set_last_session(&pool, 9999).await.unwrap();
+        assert_eq!(get_last_session(&pool).await.unwrap().unwrap().id, a);
+
+        // Garbage in the setting is ignored too.
+        set_setting(&pool, LAST_SESSION_KEY, "not-a-number").await.unwrap();
+        assert_eq!(get_last_session(&pool).await.unwrap().unwrap().id, a);
+        let _ = b;
+    }
+
+    #[tokio::test]
+    async fn last_session_is_none_without_sessions() {
+        let pool = test_pool().await;
+        sqlx::query("DELETE FROM sessions").execute(&pool).await.unwrap();
+        assert!(get_last_session(&pool).await.unwrap().is_none());
     }
 
     #[tokio::test]
