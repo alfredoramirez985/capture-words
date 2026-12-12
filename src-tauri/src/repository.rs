@@ -141,3 +141,105 @@ pub async fn set_setting(pool: &SqlitePool, key: &str, value: &str) -> Result<()
         .await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    /// A fresh in-memory database with every migration applied.
+    async fn test_pool() -> SqlitePool {
+        // One connection: each new connection to :memory: would be a separate, empty database.
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("open in-memory database");
+        sqlx::migrate!("./migrations").run(&pool).await.expect("run migrations");
+        pool
+    }
+
+    #[tokio::test]
+    async fn migrations_create_default_session() {
+        let pool = test_pool().await;
+        let sessions = get_sessions(&pool).await.unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].name, "Default Session");
+    }
+
+    #[tokio::test]
+    async fn create_session_stores_fields() {
+        let pool = test_pool().await;
+        let id = create_session(&pool, "Libro", Some("Capítulo 1"), Some(10), Some(25)).await.unwrap();
+        let s = get_sessions(&pool).await.unwrap().into_iter().find(|s| s.id == id).unwrap();
+        assert_eq!(s.name, "Libro");
+        assert_eq!(s.description.as_deref(), Some("Capítulo 1"));
+        assert_eq!((s.init_page, s.finish_page), (Some(10), Some(25)));
+        assert!(!s.is_favorite);
+    }
+
+    #[tokio::test]
+    async fn favorite_sessions_are_listed_first() {
+        let pool = test_pool().await;
+        let id = create_session(&pool, "Favorita", None, None, None).await.unwrap();
+        toggle_favorite_session(&pool, id, true).await.unwrap();
+        let sessions = get_sessions(&pool).await.unwrap();
+        assert_eq!(sessions[0].id, id);
+        assert!(sessions[0].is_favorite);
+
+        toggle_favorite_session(&pool, id, false).await.unwrap();
+        let s = get_sessions(&pool).await.unwrap().into_iter().find(|s| s.id == id).unwrap();
+        assert!(!s.is_favorite);
+    }
+
+    #[tokio::test]
+    async fn phrases_come_back_with_their_translations() {
+        let pool = test_pool().await;
+        let session = create_session(&pool, "S", None, None, None).await.unwrap();
+        let phrase = save_phrase(&pool, session, "buenos días").await.unwrap();
+        save_translation(&pool, phrase, "EN-US", "good morning").await.unwrap();
+
+        let phrases = get_phrases_with_translations(&pool, session).await.unwrap();
+        assert_eq!(phrases.len(), 1);
+        assert_eq!(phrases[0].phrase.phrase, "buenos días");
+        assert_eq!(phrases[0].translations.len(), 1);
+        assert_eq!(phrases[0].translations[0].language_code, "EN-US");
+        assert_eq!(phrases[0].translations[0].translated_text, "good morning");
+    }
+
+    #[tokio::test]
+    async fn phrases_are_scoped_to_their_session() {
+        let pool = test_pool().await;
+        let a = create_session(&pool, "A", None, None, None).await.unwrap();
+        let b = create_session(&pool, "B", None, None, None).await.unwrap();
+        save_phrase(&pool, a, "uno").await.unwrap();
+        assert_eq!(get_phrases_with_translations(&pool, a).await.unwrap().len(), 1);
+        assert!(get_phrases_with_translations(&pool, b).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn phrase_without_translation_has_empty_list() {
+        let pool = test_pool().await;
+        let session = create_session(&pool, "S", None, None, None).await.unwrap();
+        save_phrase(&pool, session, "hola").await.unwrap();
+        let phrases = get_phrases_with_translations(&pool, session).await.unwrap();
+        assert!(phrases[0].translations.is_empty());
+    }
+
+    #[tokio::test]
+    async fn settings_insert_then_update() {
+        let pool = test_pool().await;
+        assert!(get_settings(&pool).await.unwrap().is_empty());
+
+        set_setting(&pool, "translationProvider", "gemini").await.unwrap();
+        set_setting(&pool, "translationProvider", "claude").await.unwrap();
+        set_setting(&pool, "captureDelaySeconds", "5").await.unwrap();
+
+        let mut settings = get_settings(&pool).await.unwrap();
+        settings.sort();
+        assert_eq!(settings, vec![
+            ("captureDelaySeconds".to_string(), "5".to_string()),
+            ("translationProvider".to_string(), "claude".to_string()),
+        ]);
+    }
+}
