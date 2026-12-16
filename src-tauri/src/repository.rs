@@ -11,6 +11,7 @@ pub struct Session {
     pub created_at: String,
     pub updated_at: String,
     pub is_favorite: bool,
+    pub finished_at: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, FromRow, Clone)]
@@ -60,7 +61,7 @@ pub async fn create_session(
 
 pub async fn get_sessions(pool: &SqlitePool) -> Result<Vec<Session>, sqlx::Error> {
     let sessions = sqlx::query_as::<_, Session>(
-        "SELECT id, name, description, init_page, finish_page, created_at, updated_at, is_favorite FROM sessions ORDER BY is_favorite DESC, updated_at DESC"
+        &format!("SELECT {} FROM sessions ORDER BY is_favorite DESC, updated_at DESC", SESSION_COLUMNS)
     )
     .fetch_all(pool)
     .await?;
@@ -68,7 +69,7 @@ pub async fn get_sessions(pool: &SqlitePool) -> Result<Vec<Session>, sqlx::Error
     Ok(sessions)
 }
 
-const SESSION_COLUMNS: &str = "id, name, description, init_page, finish_page, created_at, updated_at, is_favorite";
+const SESSION_COLUMNS: &str = "id, name, description, init_page, finish_page, created_at, updated_at, is_favorite, finished_at";
 
 /// Settings key holding the id of the session last opened for capturing.
 pub const LAST_SESSION_KEY: &str = "lastSessionId";
@@ -123,7 +124,8 @@ pub async fn save_phrase(pool: &SqlitePool, session_id: i64, phrase: &str) -> Re
     .await?;
 
     // Mark the session as active now, so "recent" ordering follows activity.
-    sqlx::query("UPDATE sessions SET updated_at = CURRENT_TIMESTAMP WHERE id = ?")
+    // Capturing into a finished session reopens it.
+    sqlx::query("UPDATE sessions SET updated_at = CURRENT_TIMESTAMP, finished_at = NULL WHERE id = ?")
         .bind(session_id)
         .execute(&mut *tx)
         .await?;
@@ -139,7 +141,89 @@ pub async fn get_phrases_with_translations(pool: &SqlitePool, session_id: i64) -
     .bind(session_id)
     .fetch_all(pool)
     .await?;
+    with_translations(pool, phrases).await
+}
 
+/// Phrases in reading order: the manual order set on the review screen, otherwise
+/// the order they were captured in. Phrases added after a reorder go at the end.
+pub async fn get_review_phrases(pool: &SqlitePool, session_id: i64) -> Result<Vec<PhraseWithTranslations>, sqlx::Error> {
+    let phrases = sqlx::query_as::<_, Phrase>(
+        "SELECT id, session_id, phrase, created_at, translation_error FROM phrases WHERE session_id = ? \
+         ORDER BY position IS NULL, position, id"
+    )
+    .bind(session_id)
+    .fetch_all(pool)
+    .await?;
+    with_translations(pool, phrases).await
+}
+
+/// Saves a manual reading order. `ordered_ids` must be exactly the session's phrases.
+pub async fn reorder_phrases(pool: &SqlitePool, session_id: i64, ordered_ids: &[i64]) -> Result<(), String> {
+    let mut current: Vec<i64> = sqlx::query_as::<_, (i64,)>("SELECT id FROM phrases WHERE session_id = ?")
+        .bind(session_id)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|(id,)| id)
+        .collect();
+    let mut requested = ordered_ids.to_vec();
+    current.sort_unstable();
+    requested.sort_unstable();
+    if current != requested {
+        return Err("The new order must list every phrase of the session exactly once".into());
+    }
+
+    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+    for (position, id) in ordered_ids.iter().enumerate() {
+        sqlx::query("UPDATE phrases SET position = ? WHERE id = ? AND session_id = ?")
+            .bind(position as i64)
+            .bind(id)
+            .bind(session_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    tx.commit().await.map_err(|e| e.to_string())
+}
+
+pub async fn finish_session(pool: &SqlitePool, session_id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE sessions SET finished_at = CURRENT_TIMESTAMP WHERE id = ?")
+        .bind(session_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+#[derive(Serialize, Deserialize, Debug, FromRow, Clone)]
+pub struct StoredStudyGuide {
+    pub content: String,
+    pub provider: String,
+    pub created_at: String,
+}
+
+pub async fn get_study_guide(pool: &SqlitePool, session_id: i64) -> Result<Option<StoredStudyGuide>, sqlx::Error> {
+    sqlx::query_as::<_, StoredStudyGuide>("SELECT content, provider, created_at FROM study_guides WHERE session_id = ?")
+        .bind(session_id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// Saves the study guide, replacing any earlier one for the session.
+pub async fn save_study_guide(pool: &SqlitePool, session_id: i64, content: &str, provider: &str) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO study_guides (session_id, content, provider) VALUES (?, ?, ?) \
+         ON CONFLICT(session_id) DO UPDATE SET content = excluded.content, provider = excluded.provider, created_at = CURRENT_TIMESTAMP"
+    )
+    .bind(session_id)
+    .bind(content)
+    .bind(provider)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+async fn with_translations(pool: &SqlitePool, phrases: Vec<Phrase>) -> Result<Vec<PhraseWithTranslations>, sqlx::Error> {
     let mut result = Vec::new();
     for phrase in phrases {
         let translations = sqlx::query_as::<_, Translation>(
@@ -396,6 +480,66 @@ mod tests {
     async fn get_phrase_returns_none_for_missing_id() {
         let pool = test_pool().await;
         assert!(get_phrase(&pool, 9999).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn finishing_marks_the_session_and_capturing_reopens_it() {
+        let pool = test_pool().await;
+        let id = create_session(&pool, "S", None, None, None).await.unwrap();
+        finish_session(&pool, id).await.unwrap();
+        assert!(get_session(&pool, id).await.unwrap().unwrap().finished_at.is_some());
+
+        save_phrase(&pool, id, "otra frase").await.unwrap();
+        assert!(get_session(&pool, id).await.unwrap().unwrap().finished_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn review_phrases_follow_capture_order_then_manual_order() {
+        let pool = test_pool().await;
+        let s = create_session(&pool, "S", None, None, None).await.unwrap();
+        let a = save_phrase(&pool, s, "uno").await.unwrap();
+        let b = save_phrase(&pool, s, "dos").await.unwrap();
+        let c = save_phrase(&pool, s, "tres").await.unwrap();
+        let ids = |v: Vec<PhraseWithTranslations>| v.into_iter().map(|p| p.phrase.id).collect::<Vec<_>>();
+
+        assert_eq!(ids(get_review_phrases(&pool, s).await.unwrap()), vec![a, b, c]);
+
+        reorder_phrases(&pool, s, &[c, a, b]).await.unwrap();
+        assert_eq!(ids(get_review_phrases(&pool, s).await.unwrap()), vec![c, a, b]);
+
+        // A phrase captured after reordering goes at the end.
+        let d = save_phrase(&pool, s, "cuatro").await.unwrap();
+        assert_eq!(ids(get_review_phrases(&pool, s).await.unwrap()), vec![c, a, b, d]);
+    }
+
+    #[tokio::test]
+    async fn reorder_rejects_missing_extra_or_foreign_phrases() {
+        let pool = test_pool().await;
+        let s = create_session(&pool, "S", None, None, None).await.unwrap();
+        let other = create_session(&pool, "O", None, None, None).await.unwrap();
+        let a = save_phrase(&pool, s, "uno").await.unwrap();
+        let b = save_phrase(&pool, s, "dos").await.unwrap();
+        let foreign = save_phrase(&pool, other, "ajena").await.unwrap();
+
+        assert!(reorder_phrases(&pool, s, &[a]).await.is_err());
+        assert!(reorder_phrases(&pool, s, &[a, b, b]).await.is_err());
+        assert!(reorder_phrases(&pool, s, &[a, foreign]).await.is_err());
+        // Nothing was changed by the rejected calls.
+        let order: Vec<i64> = get_review_phrases(&pool, s).await.unwrap().into_iter().map(|p| p.phrase.id).collect();
+        assert_eq!(order, vec![a, b]);
+    }
+
+    #[tokio::test]
+    async fn study_guide_is_saved_and_replaced() {
+        let pool = test_pool().await;
+        let s = create_session(&pool, "S", None, None, None).await.unwrap();
+        assert!(get_study_guide(&pool, s).await.unwrap().is_none());
+
+        save_study_guide(&pool, s, "{\"v\":1}", "claude").await.unwrap();
+        save_study_guide(&pool, s, "{\"v\":2}", "gemini").await.unwrap();
+        let guide = get_study_guide(&pool, s).await.unwrap().unwrap();
+        assert_eq!(guide.content, "{\"v\":2}");
+        assert_eq!(guide.provider, "gemini");
     }
 
     #[tokio::test]

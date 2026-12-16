@@ -1,6 +1,7 @@
 mod db;
 mod repository;
 mod secrets;
+mod study_guide;
 
 use sqlx::SqlitePool;
 use tauri::Manager;
@@ -69,11 +70,16 @@ fn system_prompt(source_lang: &str, target_lang: &str) -> String {
     format!("You are a professional translator. Translate the following text from {} to {}. Reply ONLY with the translated text, no quotation marks and no extra conversation.", source_lang, target_lang)
 }
 
-async fn translate_with_gemini(client: &Client, api_key: &str, system: &str, text: &str) -> Result<String, String> {
+/// Sends one Gemini request. With `json_output`, Gemini is asked to answer in JSON.
+async fn gemini_request(client: &Client, api_key: &str, system: &str, text: &str, json_output: bool) -> Result<String, String> {
+    let mut generation_config = json!({ "temperature": 0.3 });
+    if json_output {
+        generation_config["responseMimeType"] = json!("application/json");
+    }
     let body = json!({
         "system_instruction": { "parts": [{ "text": system }] },
         "contents": [{ "parts": [{ "text": text }] }],
-        "generationConfig": { "temperature": 0.3 }
+        "generationConfig": generation_config
     });
     let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent", GEMINI_MODEL);
     let resp: serde_json::Value = client.post(&url)
@@ -82,6 +88,10 @@ async fn translate_with_gemini(client: &Client, api_key: &str, system: &str, tex
         .send().await.map_err(|e| format!("Could not reach Gemini: {}", e))?
         .json().await.map_err(|e| format!("Gemini response was not JSON: {}", e))?;
     parse_gemini_response(&resp)
+}
+
+async fn translate_with_gemini(client: &Client, api_key: &str, system: &str, text: &str) -> Result<String, String> {
+    gemini_request(client, api_key, system, text, false).await
 }
 
 /// Extracts the translated text from a Gemini generateContent response body.
@@ -96,23 +106,36 @@ fn parse_gemini_response(resp: &serde_json::Value) -> Result<String, String> {
         .ok_or_else(|| format!("Gemini unexpected response: {}", resp))
 }
 
-async fn translate_with_claude(client: &Client, api_key: &str, system: &str, text: &str) -> Result<String, String> {
-    // Haiku 5.5 thinks by default; low effort keeps a short translation fast and cheap.
-    let body = json!({
+/// The Messages API request body. With `schema`, Claude must answer with JSON matching it
+/// (structured outputs).
+fn claude_body(system: &str, text: &str, max_tokens: u32, schema: Option<serde_json::Value>) -> serde_json::Value {
+    // Haiku 5.5 thinks by default; low effort keeps requests fast and cheap.
+    let mut output_config = json!({ "effort": "low" });
+    if let Some(schema) = schema {
+        output_config["format"] = json!({ "type": "json_schema", "schema": schema });
+    }
+    json!({
         "model": CLAUDE_MODEL,
-        "max_tokens": 4096,
+        "max_tokens": max_tokens,
         "system": system,
         "messages": [{ "role": "user", "content": text }],
-        "output_config": { "effort": "low" }
-    });
+        "output_config": output_config
+    })
+}
+
+async fn claude_request(client: &Client, api_key: &str, body: &serde_json::Value) -> Result<String, String> {
     let resp = client.post("https://api.anthropic.com/v1/messages")
         .header("x-api-key", api_key)
         .header("anthropic-version", "2026-10-21")
-        .json(&body)
+        .json(body)
         .send().await.map_err(|e| format!("Could not reach Claude: {}", e))?;
     let status = resp.status().as_u16();
     let json: serde_json::Value = resp.json().await.map_err(|e| format!("Claude response was not JSON: {}", e))?;
     parse_claude_response(status, &json)
+}
+
+async fn translate_with_claude(client: &Client, api_key: &str, system: &str, text: &str) -> Result<String, String> {
+    claude_request(client, api_key, &claude_body(system, text, 4096, None)).await
 }
 
 /// A short, readable message for a failed Claude request, with a hint for common causes.
@@ -222,6 +245,81 @@ async fn retry_translation(phrase_id: i64, source_lang: String, target_lang: Str
     Ok(())
 }
 
+#[tauri::command]
+async fn finish_session(session_id: i64, pool: tauri::State<'_, SqlitePool>) -> Result<(), String> {
+    info!("Finishing session {}", session_id);
+    repository::finish_session(&pool, session_id).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_review_phrases(session_id: i64, pool: tauri::State<'_, SqlitePool>) -> Result<Vec<repository::PhraseWithTranslations>, String> {
+    repository::get_review_phrases(&pool, session_id).await.map_err(|e| {
+        error!("Error getting review phrases: {}", e);
+        e.to_string()
+    })
+}
+
+#[tauri::command]
+async fn reorder_phrases(session_id: i64, ordered_ids: Vec<i64>, pool: tauri::State<'_, SqlitePool>) -> Result<(), String> {
+    repository::reorder_phrases(&pool, session_id, &ordered_ids).await.map_err(|e| {
+        error!("Error reordering phrases: {}", e);
+        e
+    })
+}
+
+#[derive(serde::Serialize)]
+struct StudyGuideResponse {
+    guide: study_guide::StudyGuide,
+    provider: String,
+    created_at: String,
+}
+
+/// The saved study guide for a session, if one was generated.
+#[tauri::command]
+async fn get_study_guide(session_id: i64, pool: tauri::State<'_, SqlitePool>) -> Result<Option<StudyGuideResponse>, String> {
+    let Some(stored) = repository::get_study_guide(&pool, session_id).await.map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    let guide = study_guide::parse(&stored.content)?;
+    Ok(Some(StudyGuideResponse { guide, provider: stored.provider, created_at: stored.created_at }))
+}
+
+/// Asks the selected AI provider for a study guide, saves it, and returns it.
+#[tauri::command]
+async fn generate_study_guide(session_id: i64, explain_language: String, provider: String, api_key: String, pool: tauri::State<'_, SqlitePool>) -> Result<StudyGuideResponse, String> {
+    if api_key.trim().is_empty() {
+        return Err(format!("No API key set for {}. Add it in Settings.", provider_label(&provider)));
+    }
+    let phrases = repository::get_review_phrases(&pool, session_id).await.map_err(|e| e.to_string())?;
+    if phrases.is_empty() {
+        return Err("This session has no phrases yet.".into());
+    }
+    info!("Generating study guide for session {} with {}", session_id, provider);
+
+    let client = Client::new();
+    let system = study_guide::system_prompt(&explain_language);
+    let user = study_guide::user_prompt(&phrases);
+    let text = match provider.as_str() {
+        "claude" => claude_request(&client, api_key.trim(), &claude_body(&system, &user, 16000, Some(study_guide::schema()))).await,
+        "gemini" => gemini_request(&client, api_key.trim(), &system, &user, true).await,
+        other => Err(format!("Unknown provider '{}'", other)),
+    }
+    .map_err(|e| {
+        error!("Study guide failed for session {}: {}", session_id, e);
+        e
+    })?;
+
+    let guide = study_guide::parse(&text).map_err(|e| {
+        error!("Study guide for session {} could not be read: {}", session_id, e);
+        e
+    })?;
+    let content = serde_json::to_string(&guide).map_err(|e| e.to_string())?;
+    repository::save_study_guide(&pool, session_id, &content, &provider).await.map_err(|e| e.to_string())?;
+    let stored = repository::get_study_guide(&pool, session_id).await.map_err(|e| e.to_string())?
+        .ok_or("The study guide was not saved")?;
+    Ok(StudyGuideResponse { guide, provider, created_at: stored.created_at })
+}
+
 /// Opens the folder that holds the app's log file and returns its path.
 #[tauri::command]
 fn open_logs_folder(app: tauri::AppHandle) -> Result<String, String> {
@@ -305,7 +403,7 @@ pub fn run() {
 
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![create_session, get_sessions, save_phrase, get_phrases, toggle_favorite, get_user_guid, get_settings, save_settings, get_secret_storage, get_last_session, set_last_session, retry_translation, open_logs_folder])
+        .invoke_handler(tauri::generate_handler![create_session, get_sessions, save_phrase, get_phrases, toggle_favorite, get_user_guid, get_settings, save_settings, get_secret_storage, get_last_session, set_last_session, retry_translation, open_logs_folder, finish_session, get_review_phrases, reorder_phrases, get_study_guide, generate_study_guide])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
@@ -314,6 +412,22 @@ pub fn run() {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn claude_body_without_schema_is_plain_text() {
+        let body = claude_body("sys", "hola", 4096, None);
+        assert_eq!(body["model"], CLAUDE_MODEL);
+        assert_eq!(body["output_config"], json!({"effort": "low"}));
+        assert_eq!(body["messages"][0]["content"], "hola");
+    }
+
+    #[test]
+    fn claude_body_with_schema_requests_structured_output() {
+        let body = claude_body("sys", "phrases", 16000, Some(json!({"type": "object"})));
+        assert_eq!(body["max_tokens"], 16000);
+        assert_eq!(body["output_config"]["format"], json!({"type": "json_schema", "schema": {"type": "object"}}));
+        assert_eq!(body["output_config"]["effort"], "low");
+    }
 
     #[test]
     fn system_prompt_names_both_languages() {

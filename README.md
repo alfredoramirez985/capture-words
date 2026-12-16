@@ -9,6 +9,7 @@ A desktop app for capturing and translating phrases while you read or study in a
 - **Sessions.** Group phrases by book, course or class instead of one long history.
 - **Hands-free capture.** Stop typing for a few seconds and the phrase is saved on its own, or press Enter to save it right away. The delay is configurable.
 - **AI translation.** Translate with Claude (Claude Haiku 5.5) or Gemini (Gemini 2.5 Flash), using your own API key.
+- **Review after reading.** Finish a session to re-read your phrases in an order you can rearrange, practice them as flip cards, and generate an AI study guide with ways to use each phrase and topics to study.
 - **Favorites.** Star the sessions you come back to so they stay at the top.
 - **Your data stays local.** Phrases and translations are stored in a SQLite database on your machine.
 - **API keys in the system keyring.** Keys are kept in GNOME Keyring / KWallet, macOS Keychain or Windows Credential Manager. If no keyring is available they fall back to the local database, and Settings tells you so.

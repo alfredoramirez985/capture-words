@@ -107,6 +107,19 @@
     }
   }
 
+  async function finishSession() {
+    if (!appSettings.activeSession) return;
+    // Save what is still in the input before leaving.
+    if (phrase.trim()) await capturer.flush(phrase);
+    capturer.cancel();
+    try {
+      await invoke("finish_session", { sessionId: appSettings.activeSession.id });
+    } catch (err) {
+      logError(`Failed to finish session: ${err}`);
+    }
+    goto('/review');
+  }
+
   function goBack() {
     goto('/');
   }
@@ -117,7 +130,7 @@
     <nav class="navbar">
       <button class="back-btn" onclick={goBack}>&larr; Sessions</button>
       <h2 class="session-title">{appSettings.activeSession.name}</h2>
-      <div style="width: 100px;"></div> <!-- Spacer -->
+      <button type="button" class="finish-btn" onclick={finishSession}>Finish Session</button>
     </nav>
 
     {#if missingKey}
