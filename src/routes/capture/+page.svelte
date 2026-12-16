@@ -107,6 +107,75 @@
     }
   }
 
+  // Editing and deleting phrases
+  let editingId: number | null = $state(null);
+  let editText = $state("");
+  let confirmDeleteId: number | null = $state(null);
+  let actionError = $state("");
+
+  function startEdit(sp: PhraseWithTranslations) {
+    editingId = sp.id;
+    editText = sp.phrase;
+    confirmDeleteId = null;
+    actionError = "";
+  }
+
+  function cancelEdit() {
+    editingId = null;
+    editText = "";
+  }
+
+  async function saveEdit(sp: PhraseWithTranslations) {
+    const text = editText.trim();
+    if (!text) return;
+    if (text === sp.phrase) {
+      cancelEdit();
+      return;
+    }
+    try {
+      // The phrase is translated again with the current languages and provider.
+      await invoke("update_phrase", {
+        phraseId: sp.id,
+        text,
+        sourceLang,
+        targetLang,
+        provider: appSettings.translationProvider,
+        apiKey: activeApiKey()
+      });
+      cancelEdit();
+      await loadPhrases();
+    } catch (err) {
+      actionError = `Could not save the change: ${err}`;
+      logError(actionError);
+    }
+  }
+
+  function handleEditKeyDown(event: KeyboardEvent, sp: PhraseWithTranslations) {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      saveEdit(sp);
+    } else if (event.key === "Escape") {
+      cancelEdit();
+    }
+  }
+
+  async function deletePhrase(phraseId: number) {
+    try {
+      await invoke("delete_phrase", { phraseId });
+      confirmDeleteId = null;
+      await loadPhrases();
+    } catch (err) {
+      actionError = `Could not delete the phrase: ${err}`;
+      logError(actionError);
+    }
+  }
+
+  /** Focuses an element when it appears (the inline edit field). */
+  function autofocus(node: HTMLInputElement) {
+    node.focus();
+    node.select();
+  }
+
   async function finishSession() {
     if (!appSettings.activeSession) return;
     // Save what is still in the input before leaving.
@@ -177,16 +246,43 @@
     
     <div style="margin-top: 40px; text-align: left; max-width: 500px; margin-left: auto; margin-right: auto;">
       <h3 style="text-align: center;">Captured so far:</h3>
+      {#if actionError}<p class="action-error" role="alert">{actionError}</p>{/if}
       {#if savedPhrases.length === 0}
         <p style="color: #666; text-align: center;">Waiting for input...</p>
       {:else}
         <ul style="list-style-type: none; padding: 0;">
-          {#each savedPhrases as sp}
+          {#each savedPhrases as sp (sp.id)}
             <li class="phrase-item">
-              <div style="display: flex; justify-content: space-between; align-items: baseline;">
-                <strong>{sp.phrase}</strong> 
-                <small style="color: #888;">{sp.created_at}</small>
-              </div>
+              {#if editingId === sp.id}
+                <div class="edit-row">
+                  <input
+                    class="edit-input"
+                    aria-label="Edit phrase"
+                    bind:value={editText}
+                    onkeydown={(e) => handleEditKeyDown(e, sp)}
+                    use:autofocus
+                  />
+                  <button type="button" class="small-btn" onclick={() => saveEdit(sp)} disabled={!editText.trim()}>Save</button>
+                  <button type="button" class="small-btn" onclick={cancelEdit}>Cancel</button>
+                </div>
+                <small class="edit-hint">Enter to save · Esc to cancel · It will be translated again</small>
+              {:else}
+                <div class="phrase-header">
+                  <strong>{sp.phrase}</strong>
+                  <div class="phrase-actions">
+                    <small style="color: #888;">{sp.created_at}</small>
+                    <button type="button" class="icon-btn" title="Edit phrase" aria-label="Edit phrase" onclick={() => startEdit(sp)}>✎</button>
+                    <button type="button" class="icon-btn" title="Delete phrase" aria-label="Delete phrase" onclick={() => { confirmDeleteId = sp.id; editingId = null; }}>🗑</button>
+                  </div>
+                </div>
+              {/if}
+              {#if confirmDeleteId === sp.id}
+                <div class="confirm-row" role="alert">
+                  <span>Delete this phrase and its translation?</span>
+                  <button type="button" class="small-btn danger" onclick={() => deletePhrase(sp.id)}>Delete</button>
+                  <button type="button" class="small-btn" onclick={() => (confirmDeleteId = null)}>Cancel</button>
+                </div>
+              {/if}
               {#if sp.translations && sp.translations.length > 0}
                 <div class="translations">
                   {#each sp.translations as t}
@@ -305,6 +401,33 @@
   padding: 4px 12px;
   font-size: 0.9em;
 }
+.phrase-header { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
+.phrase-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.icon-btn {
+  padding: 2px 6px;
+  font-size: 0.9em;
+  line-height: 1;
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  opacity: 0.55;
+}
+.icon-btn:hover { opacity: 1; border-color: var(--purple-border); }
+.edit-row { display: flex; gap: 8px; align-items: center; }
+.edit-input { flex-grow: 1; padding: 0.5em 0.8em; }
+.edit-hint { display: block; margin-top: 6px; color: var(--text-muted); }
+.small-btn { padding: 4px 12px; font-size: 0.9em; flex-shrink: 0; }
+.danger { border-color: rgba(248, 113, 113, 0.6); color: #f87171; }
+.confirm-row {
+  margin-top: 10px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.9em;
+  color: #f87171;
+}
+.confirm-row span { flex-grow: 1; }
+.action-error { color: #f87171; text-align: center; }
 @keyframes pulse {
   from { opacity: 0.6; }
   to { opacity: 1; }

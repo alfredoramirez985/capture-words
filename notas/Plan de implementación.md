@@ -1,7 +1,7 @@
 ---
 title: Plan de implementación
 created: 2026-12-11
-updated: 2026-12-11
+updated: 2026-12-16
 tags:
   - capture-words
   - roadmap
@@ -12,45 +12,55 @@ tags:
 
 Plan para las mejoras pendientes de [[Visión del producto]]. Cada fase es una rama `feature/*` desde `develop`, con su PR, siguiendo gitflow. Las fases van en orden de dependencia: las primeras preparan lo que usan las siguientes.
 
-> [!info] Punto de partida (develop, 2026-12-11)
-> - Tablas: `sessions` (con `init_page`, `finish_page`, `is_favorite`), `phrases`, `translations`, `settings`.
-> - Pantallas: inicio `/`, captura `/capture`, sesiones `/past-sessions`, configuración `/settings`.
+> [!info] Estado actual (develop, 2026-12-16, versión 0.2.0)
+> - Tablas: `sessions` (con `init_page`, `finish_page`, `is_favorite`, `finished_at`), `phrases` (con `translation_error`, `position`), `translations`, `settings`, `study_guides`.
+> - Pantallas: inicio `/`, captura `/capture`, sesiones `/past-sessions`, repaso de sesión `/review`, configuración `/settings`.
+> - Proveedores: Gemini y Claude (Haiku 5.5), elegibles en Settings o en la captura. Claves en el llavero del sistema.
 > - Pruebas: Rust (`cargo test`) y Vitest, con CI en GitHub Actions.
 
 ## Resumen
 
-| Fase | Rama | Mejora | Tamaño |
-|---|---|---|---|
-| 0 | `fix/capture-bugs` | Errores conocidos | S |
-| 1 | `feature/edit-delete-phrases` | Editar y borrar frases y sesiones | S |
-| 2 | `feature/session-pages` | Usar los campos de páginas | S |
-| 3 | `feature/search` | Buscar en frases guardadas | M |
-| 4 | `feature/ai-context` | Ejemplos, registro y explicación de la IA | M |
-| 5 | `feature/review-mode` | Modo de repaso con repetición espaciada | L |
-| 6 | `feature/export` | Exportar a CSV y Anki | S |
+| Fase | Rama | Mejora | Tamaño | Estado |
+|---|---|---|---|---|
+| 0 | `fix/capture-bugs` | Errores conocidos | S | ✅ PR #10 |
+| 1 | `feature/edit-delete` | Editar y borrar frases y sesiones | S | 🚧 En curso |
+| 2 | `feature/session-pages` | Usar los campos de páginas | S | ⏳ |
+| 3 | `feature/search` | Buscar en frases guardadas | M | ⏳ |
+| 4 | `feature/ai-context` | Ejemplos, registro y explicación de la IA | M | ⏳ |
+| 5 | `feature/review-mode` | Modo de repaso con repetición espaciada | L | 🟡 Parcial (PR #14) |
+| 6 | `feature/export` | Exportar a CSV y Anki | S | ⏳ |
+
+Fuera del plan original también se hicieron: botón "Continue With the Last Session" (PR #11), manejo de errores de traducción con Retry (PR #12), selector de proveedor en la captura (PR #13) y el repaso de sesión con guía de estudio (PR #14).
 
 S = un día o menos, M = 2–3 días, L = una semana aprox.
 
 ---
 
-## Fase 0 — Errores conocidos
+## Fase 0 — Errores conocidos ✅
 
 Arreglar antes de construir encima. Encontrados al revisar `develop`.
 
-- [ ] **Frase guardada dos veces:** si el temporizador de captura se dispara mientras un guardado con Enter sigue en curso, se guarda otra vez. Limpiar el temporizador *antes* del `await` y usar una bandera `saving` (`src/routes/capture/+page.svelte`).
-- [ ] **Temporizador vivo al salir:** limpiarlo en `onDestroy` de la página de captura.
-- [ ] **`updated_at` nunca cambia:** actualizarlo al guardar una frase en la sesión, para que "recientes" ordene por actividad (`repository.rs`).
-- [ ] **"Back to Capture" lleva al inicio:** renombrar el botón o llevarlo a `/capture` si hay sesión activa.
-- [ ] **Versiones de Tauri desalineadas:** actualizar `@tauri-apps/api`, `@tauri-apps/plugin-opener` y `@tauri-apps/plugin-log` a la versión de los crates.
-- [ ] Pruebas: Rust para `updated_at`; Vitest para la lógica de captura si se extrae a un módulo.
+- [x] **Frase guardada dos veces:** si el temporizador de captura se dispara mientras un guardado con Enter sigue en curso, se guarda otra vez. Limpiar el temporizador *antes* del `await` y usar una bandera `saving` (`src/routes/capture/+page.svelte`).
+- [x] **Temporizador vivo al salir:** limpiarlo en `onDestroy` de la página de captura.
+- [x] **`updated_at` nunca cambia:** actualizarlo al guardar una frase en la sesión, para que "recientes" ordene por actividad (`repository.rs`).
+- [x] **"Back to Capture" lleva al inicio:** renombrar el botón o llevarlo a `/capture` si hay sesión activa.
+- [x] **Versiones de Tauri desalineadas:** actualizar `@tauri-apps/api`, `@tauri-apps/plugin-opener` y `@tauri-apps/plugin-log` a la versión de los crates.
+- [x] Pruebas: Rust para `updated_at`; Vitest para la lógica de captura si se extrae a un módulo.
+
+> [!success] Hecha en PR #10 (`fix/capture-bugs`). La lógica de captura quedó en `src/lib/capture.ts`, con pruebas en Vitest.
 
 ## Fase 1 — Editar y borrar
 
-- [ ] **Base de datos:** nada nuevo. Las claves foráneas ya tienen `ON DELETE CASCADE` y sqlx activa `foreign_keys`, así que borrar una frase borra sus traducciones.
-- [ ] **Rust:** comandos `update_phrase(id, text)`, `delete_phrase(id)`, `update_session(id, name, description)`, `delete_session(id)`.
-- [ ] **Editar una frase:** decidir si se vuelve a traducir. Recomendado: sí, borrar sus traducciones y lanzar la traducción de nuevo.
-- [ ] **UI:** menú por frase en `/capture` (editar en línea, borrar con confirmación); editar y borrar sesiones en `/past-sessions`.
-- [ ] **Pruebas:** borrar en cascada, editar, y que no se pueda borrar lo de otra sesión.
+- [x] **Base de datos:** nada nuevo. Las claves foráneas ya tienen `ON DELETE CASCADE` y sqlx activa `foreign_keys`, así que borrar una frase borra sus traducciones.
+- [x] **Rust:** comandos `update_phrase(id, text)`, `delete_phrase(id)`, `update_session(id, name, description)`, `delete_session(id)`.
+- [x] **Editar una frase:** decidir si se vuelve a traducir. Recomendado: sí, borrar sus traducciones y lanzar la traducción de nuevo.
+- [x] **UI:** menú por frase en `/capture` (editar en línea, borrar con confirmación); editar y borrar sesiones en `/past-sessions`.
+- [x] **Pruebas:** borrar en cascada, editar, y que no se pueda borrar lo de otra sesión.
+
+> [!note] Cómo quedó (rama `feature/edit-delete`)
+> - Editar una frase borra sus traducciones y su error, y la vuelve a traducir con los idiomas y el proveedor actuales. Si una traducción vieja llega después de editar o borrar, se descarta.
+> - Borrar una sesión borra también sus frases, traducciones y guía de estudio, y olvida "la última sesión" si era esa.
+> - La confirmación para borrar es en línea (sin ventanas emergentes), en la frase o en la tarjeta de la sesión.
 
 ## Fase 2 — Páginas del libro
 
@@ -86,12 +96,15 @@ Arreglar antes de construir encima. Encontrados al revisar `develop`.
 
 Lo que más distingue la app de Google Translate.
 
+> [!note] Avance (PR #14)
+> Ya existe `/review`: repaso **por sesión** con pestañas Reading (orden de lectura arrastrable), Cards (tarjetas simples, en orden o mezcladas) y Study guide (formas de usar cada frase y temas de estudio, generados por la IA). Falta la repetición espaciada. Al hacerla, integrarla en esa misma pantalla (por ejemplo una pestaña "Spaced review") y agregar una vista global para "lo que toca hoy" de todas las sesiones, en vez de crear otra ruta `/review`.
+
 - [ ] **Algoritmo:** repetición espaciada **SM-2** (el de Anki clásico). Es simple, conocido y fácil de probar. Más adelante se puede cambiar a FSRS.
 - [ ] **Base de datos:** tabla `reviews` (`phrase_id` único, `due_at`, `interval_days`, `ease`, `repetitions`, `last_reviewed_at`), creada al guardar cada frase.
 - [ ] **Rust:**
   - `get_due_reviews(session_id?, limit)` y `grade_review(phrase_id, grade)` con notas 0–3 (Otra vez, Difícil, Bien, Fácil).
   - SM-2 como **función pura** (`next_review(state, grade, now) -> state`), probada a fondo sin base de datos.
-- [ ] **UI:** ruta `/review` con tarjetas: muestra la frase, "Mostrar respuesta" revela la traducción (y los detalles de la fase 4), y cuatro botones para calificar. Atajos de teclado 1–4 y espacio.
+- [ ] **UI:** tarjetas en `/review` (ya hay tarjetas simples; agregar calificación): muestra la frase, "Mostrar respuesta" revela la traducción (y los detalles de la fase 4), y cuatro botones para calificar. Atajos de teclado 1–4 y espacio.
 - [ ] **Inicio:** "Tienes N frases para repasar hoy".
 - [ ] **Opcional:** repasar en sentido inverso (de la traducción a la frase).
 - [ ] **Pruebas:** SM-2 (intervalos crecientes, reinicio con "Otra vez", límite de `ease`), y frases pendientes por fecha y sesión.
@@ -108,9 +121,10 @@ Lo que más distingue la app de Google Translate.
 
 ## Después del plan
 
-- [ ] Release `0.2.0`: rama `release/0.2.0` desde `develop`, fusión a `main` y etiqueta `v0.2.0`.
+- [x] Release `0.2.0`: rama `release/0.2.0` desde `develop`, fusión a `main` y etiqueta `v0.2.0` (PR #15, de regreso a `develop` en PR #16). [Release en GitHub](https://github.com/alfredoramirez985/capture-words/releases/tag/v0.2.0).
+- [ ] Workflow que compile los instaladores (AppImage, `.deb`, `.rpm`) al crear una etiqueta y los adjunte al release.
 - [ ] Capturas de pantalla para el README.
 - [ ] Publicación en Flathub: identificador `io.github.alfredoramirez985.CaptureWords`, `Cargo.lock` en git, metadatos AppStream y manifiesto de Flatpak.
 
 > [!tip] Orden alternativo
-> Si lo que más quieres es usarla para estudiar ya, se puede saltar de la fase 1 a la 5 (repaso). La búsqueda y los detalles de la IA mejoran el repaso, pero no son requisito.
+> Si lo que más quieres es usarla para estudiar ya, se puede saltar de la fase 1 a la 5 (repetición espaciada), que ya tiene la base de tarjetas. La búsqueda y los detalles de la IA mejoran el repaso, pero no son requisito.

@@ -176,6 +176,17 @@ fn spawn_translation(app: tauri::AppHandle, pool: SqlitePool, phrase_id: i64, ph
             }
         };
 
+        // The phrase may have been edited or deleted while it was being translated; then
+        // this result is stale, and the newer request (if any) will record its own outcome.
+        match repository::get_phrase(&pool, phrase_id).await {
+            Ok(Some(current)) if current.phrase == phrase => {}
+            Ok(_) => {
+                info!("Discarding a stale translation for phrase {}", phrase_id);
+                return;
+            }
+            Err(e) => error!("Could not check phrase {} before saving its translation: {}", phrase_id, e),
+        }
+
         let outcome = match result {
             Ok(translated) => repository::save_translation(&pool, phrase_id, &target_lang, &translated).await
                 .map(|_| ())
@@ -243,6 +254,59 @@ async fn retry_translation(phrase_id: i64, source_lang: String, target_lang: Str
     repository::set_translation_error(&pool, phrase_id, None).await.map_err(|e| e.to_string())?;
     spawn_translation(app, pool.inner().clone(), phrase_id, phrase.phrase, source_lang, target_lang, provider, api_key);
     Ok(())
+}
+
+/// Changes a phrase's text and translates it again.
+#[tauri::command]
+async fn update_phrase(phrase_id: i64, text: String, source_lang: String, target_lang: String, provider: String, api_key: String, app: tauri::AppHandle, pool: tauri::State<'_, SqlitePool>) -> Result<(), String> {
+    info!("Updating phrase {}", phrase_id);
+    let phrase = repository::update_phrase(&pool, phrase_id, &text).await
+        .map_err(|e| {
+            error!("Error updating phrase {}: {}", phrase_id, e);
+            e
+        })?
+        .ok_or_else(|| format!("Phrase {} not found", phrase_id))?;
+    spawn_translation(app, pool.inner().clone(), phrase_id, phrase.phrase, source_lang, target_lang, provider, api_key);
+    Ok(())
+}
+
+#[tauri::command]
+async fn delete_phrase(phrase_id: i64, pool: tauri::State<'_, SqlitePool>) -> Result<(), String> {
+    info!("Deleting phrase {}", phrase_id);
+    match repository::delete_phrase(&pool, phrase_id).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(format!("Phrase {} not found", phrase_id)),
+        Err(e) => {
+            error!("Error deleting phrase {}: {}", phrase_id, e);
+            Err(e.to_string())
+        }
+    }
+}
+
+#[tauri::command]
+async fn update_session(session_id: i64, name: String, description: Option<String>, pool: tauri::State<'_, SqlitePool>) -> Result<(), String> {
+    info!("Updating session {}", session_id);
+    match repository::update_session(&pool, session_id, &name, description.as_deref()).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(format!("Session {} not found", session_id)),
+        Err(e) => {
+            error!("Error updating session {}: {}", session_id, e);
+            Err(e)
+        }
+    }
+}
+
+#[tauri::command]
+async fn delete_session(session_id: i64, pool: tauri::State<'_, SqlitePool>) -> Result<(), String> {
+    info!("Deleting session {}", session_id);
+    match repository::delete_session(&pool, session_id).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(format!("Session {} not found", session_id)),
+        Err(e) => {
+            error!("Error deleting session {}: {}", session_id, e);
+            Err(e.to_string())
+        }
+    }
 }
 
 #[tauri::command]
@@ -403,7 +467,7 @@ pub fn run() {
 
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![create_session, get_sessions, save_phrase, get_phrases, toggle_favorite, get_user_guid, get_settings, save_settings, get_secret_storage, get_last_session, set_last_session, retry_translation, open_logs_folder, finish_session, get_review_phrases, reorder_phrases, get_study_guide, generate_study_guide])
+        .invoke_handler(tauri::generate_handler![create_session, get_sessions, save_phrase, get_phrases, toggle_favorite, get_user_guid, get_settings, save_settings, get_secret_storage, get_last_session, set_last_session, retry_translation, open_logs_folder, finish_session, get_review_phrases, reorder_phrases, get_study_guide, generate_study_guide, update_phrase, delete_phrase, update_session, delete_session])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
