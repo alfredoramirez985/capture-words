@@ -9,6 +9,7 @@ A desktop app for capturing and translating phrases while you read or study in a
 - **Sessions.** Group phrases by book, course or class instead of one long history.
 - **Hands-free capture.** Stop typing for a few seconds and the phrase is saved on its own, or press Enter to save it right away. The delay is configurable.
 - **AI translation.** Translate with Claude (Claude Haiku 5.5) or Gemini (Gemini 2.5 Flash), using your own API key.
+- **Context for better translations.** Optionally add the sentence a phrase comes from (up to 500 characters), and the AI uses it to pick the right meaning. The context is shown with the phrase when you review.
 - **Review after reading.** Finish a session to re-read your phrases in an order you can rearrange, practice them as flip cards, and generate an AI study guide with ways to use each phrase and topics to study.
 - **Favorites.** Star the sessions you come back to so they stay at the top.
 - **Your data stays local.** Phrases and translations are stored in a SQLite database on your machine.
@@ -77,6 +78,12 @@ cargo test --manifest-path src-tauri/Cargo.toml --no-default-features -- --ignor
 ```
 
 GitHub Actions runs the type check and both test suites on every push and pull request to `main` and `develop`.
+
+## Copyright and fair use
+
+Capture Words is meant for personal study. It keeps **brief excerpts** of what you read: a phrase and, if you want, the sentence around it. That is why the context is limited to 500 characters (a sentence or two), and why everything stays in a local database on your machine; the app has no sharing or syncing.
+
+Please respect the copyright of what you read: use the app for short quotes for your own study, not to copy or share whole passages of a book. Phrases and contexts are sent to the AI provider you choose (Claude or Gemini) to be translated, under that provider's terms.
 
 ## Contributing
 

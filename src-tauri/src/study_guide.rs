@@ -80,13 +80,17 @@ pub fn system_prompt(explain_language: &str) -> String {
     )
 }
 
-/// The user message: the phrases in reading order, each with its translation if there is one.
+/// The user message: the phrases in reading order, each with its translation if there is
+/// one, and the sentence it came from when the learner saved it.
 pub fn user_prompt(phrases: &[PhraseWithTranslations]) -> String {
     let mut text = String::from("Phrases, in reading order:\n");
     for (i, p) in phrases.iter().take(MAX_PHRASES).enumerate() {
         match p.translations.first() {
             Some(t) => text.push_str(&format!("{}. {} — {}\n", i + 1, p.phrase.phrase, t.translated_text)),
             None => text.push_str(&format!("{}. {}\n", i + 1, p.phrase.phrase)),
+        }
+        if let Some(context) = &p.phrase.context {
+            text.push_str(&format!("   Context: {}\n", context));
         }
     }
     text
@@ -122,6 +126,7 @@ mod tests {
                 phrase: text.into(),
                 created_at: String::new(),
                 translation_error: None,
+                context: None,
             },
             translations: translation
                 .map(|t| vec![Translation {
@@ -165,6 +170,14 @@ mod tests {
         let text = user_prompt(&[phrase(1, "first", Some("primero")), phrase(2, "second", None)]);
         assert!(text.contains("1. first — primero\n"));
         assert!(text.contains("2. second\n"));
+    }
+
+    #[test]
+    fn user_prompt_includes_the_context_under_its_phrase() {
+        let mut p = phrase(1, "plunges", Some("se hunde"));
+        p.phrase.context = Some("The tower plunges into the earth.".into());
+        let text = user_prompt(&[p]);
+        assert!(text.contains("1. plunges — se hunde\n   Context: The tower plunges into the earth.\n"));
     }
 
     #[test]

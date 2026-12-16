@@ -8,7 +8,7 @@
   import { EXPLAIN_LANGUAGES, languageName, mostCommonLanguage, moveItem, shuffled } from "$lib/review";
 
   type Translation = { id: number; language_code: string; translated_text: string };
-  type ReviewPhrase = { id: number; phrase: string; translation_error: string | null; translations: Translation[] };
+  type ReviewPhrase = { id: number; phrase: string; translation_error: string | null; context: string | null; translations: Translation[] };
   type StudyGuide = {
     phrase_tips: { phrase: string; ways_to_use: string[] }[];
     study_topics: { title: string; description: string; related_phrases: string[] }[];
@@ -172,6 +172,7 @@
             <span class="handle" aria-hidden="true">⋮⋮</span>
             <div class="reading-text">
               <strong>{p.phrase}</strong>
+              {#if p.context}<span class="context">“{p.context}”</span>{/if}
               {#if translationOf(p)}
                 <span class="translation">{translationOf(p)}</span>
               {:else if p.translation_error}
@@ -199,6 +200,7 @@
             {:else}
               <span class="card-back">{translationOf(card) ?? "No translation yet"}</span>
               <small class="card-original">{card.phrase}</small>
+              {#if card.context}<small class="card-context">“{card.context}”</small>{/if}
             {/if}
           </button>
           <div class="card-nav">
@@ -329,6 +331,8 @@
 .card.flipped { border-color: var(--purple-highlight); }
 .card-back { color: var(--purple-highlight); }
 .card-original { font-size: 0.55em; color: var(--text-muted); }
+.card-context { font-size: 0.5em; font-style: italic; color: var(--text-muted); max-width: 90%; }
+.context { font-size: 0.85em; font-style: italic; color: var(--text-muted); }
 
 .guide { width: 100%; max-width: 720px; display: flex; flex-direction: column; gap: 8px; }
 .guide-controls { display: flex; gap: 10px; align-items: center; justify-content: center; flex-wrap: wrap; }
