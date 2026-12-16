@@ -148,6 +148,14 @@
           <option value="PT-BR">Portuguese</option>
         </select>
       </div>
+      <!-- Same setting as in Settings; saved automatically and used for new phrases and Retry. -->
+      <div class="lang-group" style="margin-left: 20px;">
+        <label for="provider-select">With:</label>
+        <select id="provider-select" bind:value={appSettings.translationProvider}>
+          <option value="claude">Claude</option>
+          <option value="gemini">Gemini</option>
+        </select>
+      </div>
     </div>
 
     <div class="row" style="margin-top: 40px;">
@@ -210,7 +218,7 @@
   margin: 0 auto 40px auto;
 }
 .session-title { flex-grow: 1; margin: 0; }
-.lang-selector-row { display: flex; justify-content: center; gap: 20px; margin-top: 20px; }
+.lang-selector-row { display: flex; flex-wrap: wrap; justify-content: center; gap: 20px; margin-top: 20px; }
 .lang-group { display: flex; align-items: center; gap: 8px; }
 .lang-group select { min-width: 120px; }
 .row { display: flex; justify-content: center; }
