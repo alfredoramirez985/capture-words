@@ -35,6 +35,7 @@ pub struct Phrase {
     pub session_id: i64,
     pub phrase: String,
     pub created_at: String,
+    pub translation_error: Option<String>,
 }
 
 pub async fn create_session(
@@ -133,7 +134,7 @@ pub async fn save_phrase(pool: &SqlitePool, session_id: i64, phrase: &str) -> Re
 
 pub async fn get_phrases_with_translations(pool: &SqlitePool, session_id: i64) -> Result<Vec<PhraseWithTranslations>, sqlx::Error> {
     let phrases = sqlx::query_as::<_, Phrase>(
-        "SELECT id, session_id, phrase, created_at FROM phrases WHERE session_id = ? ORDER BY created_at DESC"
+        "SELECT id, session_id, phrase, created_at, translation_error FROM phrases WHERE session_id = ? ORDER BY created_at DESC"
     )
     .bind(session_id)
     .fetch_all(pool)
@@ -155,6 +156,40 @@ pub async fn get_phrases_with_translations(pool: &SqlitePool, session_id: i64) -
     }
 
     Ok(result)
+}
+
+pub async fn get_phrase(pool: &SqlitePool, id: i64) -> Result<Option<Phrase>, sqlx::Error> {
+    sqlx::query_as::<_, Phrase>("SELECT id, session_id, phrase, created_at, translation_error FROM phrases WHERE id = ?")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// Records why translating a phrase failed, or clears it with None.
+pub async fn set_translation_error(pool: &SqlitePool, phrase_id: i64, error: Option<&str>) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE phrases SET translation_error = ? WHERE id = ?")
+        .bind(error)
+        .bind(phrase_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Message stored for phrases whose translation never finished.
+pub const INTERRUPTED_MESSAGE: &str = "Translation was interrupted. Retry to translate it.";
+
+/// At startup no translation can be running, so any phrase with neither a translation
+/// nor an error was interrupted (app closed mid-request, or saved by an older version).
+/// Marks them so the UI offers Retry instead of showing "Translating..." forever.
+pub async fn mark_interrupted_translations(pool: &SqlitePool) -> Result<u64, sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE phrases SET translation_error = ? \
+         WHERE translation_error IS NULL AND id NOT IN (SELECT phrase_id FROM translations)"
+    )
+    .bind(INTERRUPTED_MESSAGE)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
 }
 
 pub async fn save_translation(pool: &SqlitePool, phrase_id: i64, language_code: &str, translated_text: &str) -> Result<i64, sqlx::Error> {
@@ -322,6 +357,45 @@ mod tests {
         let pool = test_pool().await;
         sqlx::query("DELETE FROM sessions").execute(&pool).await.unwrap();
         assert!(get_last_session(&pool).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn translation_error_is_saved_and_cleared() {
+        let pool = test_pool().await;
+        let session = create_session(&pool, "S", None, None, None).await.unwrap();
+        let id = save_phrase(&pool, session, "hola").await.unwrap();
+        assert_eq!(get_phrase(&pool, id).await.unwrap().unwrap().translation_error, None);
+
+        set_translation_error(&pool, id, Some("No API key")).await.unwrap();
+        let phrases = get_phrases_with_translations(&pool, session).await.unwrap();
+        assert_eq!(phrases[0].phrase.translation_error.as_deref(), Some("No API key"));
+
+        set_translation_error(&pool, id, None).await.unwrap();
+        assert_eq!(get_phrase(&pool, id).await.unwrap().unwrap().translation_error, None);
+    }
+
+    #[tokio::test]
+    async fn only_unfinished_phrases_are_marked_interrupted() {
+        let pool = test_pool().await;
+        let session = create_session(&pool, "S", None, None, None).await.unwrap();
+        let pending = save_phrase(&pool, session, "pendiente").await.unwrap();
+        let translated = save_phrase(&pool, session, "traducida").await.unwrap();
+        save_translation(&pool, translated, "EN-US", "translated").await.unwrap();
+        let failed = save_phrase(&pool, session, "fallida").await.unwrap();
+        set_translation_error(&pool, failed, Some("No API key")).await.unwrap();
+
+        assert_eq!(mark_interrupted_translations(&pool).await.unwrap(), 1);
+
+        let error_of = |id| { let pool = pool.clone(); async move { get_phrase(&pool, id).await.unwrap().unwrap().translation_error } };
+        assert_eq!(error_of(pending).await.as_deref(), Some(INTERRUPTED_MESSAGE));
+        assert_eq!(error_of(translated).await, None);
+        assert_eq!(error_of(failed).await.as_deref(), Some("No API key"));
+    }
+
+    #[tokio::test]
+    async fn get_phrase_returns_none_for_missing_id() {
+        let pool = test_pool().await;
+        assert!(get_phrase(&pool, 9999).await.unwrap().is_none());
     }
 
     #[tokio::test]

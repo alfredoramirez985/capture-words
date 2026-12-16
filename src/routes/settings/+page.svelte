@@ -6,6 +6,17 @@
 
   // "keyring" or "database"; empty until known.
   let secretStorage = $state("");
+  let logsPath = $state("");
+  let logsError = $state("");
+
+  async function openLogs() {
+    logsError = "";
+    try {
+      logsPath = await invoke("open_logs_folder");
+    } catch (err) {
+      logsError = `Could not open the logs folder: ${err}`;
+    }
+  }
 
   onMount(async () => {
     try {
@@ -53,6 +64,17 @@
     </p>
   {/if}
 
+  <div class="logs">
+    <p class="storage-note">Translation errors and other problems are written to the app's log file.</p>
+    <button type="button" onclick={openLogs}>Open Logs Folder</button>
+    {#if logsPath}
+      <p class="storage-note"><code>{logsPath}</code></p>
+    {/if}
+    {#if logsError}
+      <p class="storage-note warning">{logsError}</p>
+    {/if}
+  </div>
+
   <div class="row" style="margin-top: 20px; justify-content: center; display: flex;">
     <button type="button" onclick={() => goto('/')}>&larr; Back to Home</button>
   </div>
@@ -75,6 +97,13 @@ h2 {
   margin: 0 auto;
   font-size: 0.9em;
   opacity: 0.8;
+}
+.logs {
+  margin-top: 24px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
 }
 .storage-note.warning {
   color: #fbbf24;
