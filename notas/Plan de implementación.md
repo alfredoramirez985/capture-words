@@ -23,14 +23,14 @@ Plan para las mejoras pendientes de [[Visión del producto]]. Cada fase es una r
 | Fase | Rama | Mejora | Tamaño | Estado |
 |---|---|---|---|---|
 | 0 | `fix/capture-bugs` | Errores conocidos | S | ✅ PR #10 |
-| 1 | `feature/edit-delete` | Editar y borrar frases y sesiones | S | 🚧 En curso |
+| 1 | `feature/edit-delete` | Editar y borrar frases y sesiones | S | ✅ PR #17 |
 | 2 | `feature/session-pages` | Usar los campos de páginas | S | ⏳ |
 | 3 | `feature/search` | Buscar en frases guardadas | M | ⏳ |
 | 4 | `feature/ai-context` | Ejemplos, registro y explicación de la IA | M | ⏳ |
 | 5 | `feature/review-mode` | Modo de repaso con repetición espaciada | L | 🟡 Parcial (PR #14) |
 | 6 | `feature/export` | Exportar a CSV y Anki | S | ⏳ |
 
-Fuera del plan original también se hicieron: botón "Continue With the Last Session" (PR #11), manejo de errores de traducción con Retry (PR #12), selector de proveedor en la captura (PR #13) y el repaso de sesión con guía de estudio (PR #14).
+Fuera del plan original también se hicieron: botón "Continue With the Last Session" (PR #11), manejo de errores de traducción con Retry (PR #12), selector de proveedor en la captura (PR #13), el repaso de sesión con guía de estudio (PR #14) y los idiomas recordados por sesión (`feature/session-languages`).
 
 S = un día o menos, M = 2–3 días, L = una semana aprox.
 
@@ -49,7 +49,7 @@ Arreglar antes de construir encima. Encontrados al revisar `develop`.
 
 > [!success] Hecha en PR #10 (`fix/capture-bugs`). La lógica de captura quedó en `src/lib/capture.ts`, con pruebas en Vitest.
 
-## Fase 1 — Editar y borrar
+## Fase 1 — Editar y borrar ✅
 
 - [x] **Base de datos:** nada nuevo. Las claves foráneas ya tienen `ON DELETE CASCADE` y sqlx activa `foreign_keys`, así que borrar una frase borra sus traducciones.
 - [x] **Rust:** comandos `update_phrase(id, text)`, `delete_phrase(id)`, `update_session(id, name, description)`, `delete_session(id)`.
@@ -57,10 +57,19 @@ Arreglar antes de construir encima. Encontrados al revisar `develop`.
 - [x] **UI:** menú por frase en `/capture` (editar en línea, borrar con confirmación); editar y borrar sesiones en `/past-sessions`.
 - [x] **Pruebas:** borrar en cascada, editar, y que no se pueda borrar lo de otra sesión.
 
-> [!note] Cómo quedó (rama `feature/edit-delete`)
+> [!success] Hecha en PR #17 (`feature/edit-delete`)
 > - Editar una frase borra sus traducciones y su error, y la vuelve a traducir con los idiomas y el proveedor actuales. Si una traducción vieja llega después de editar o borrar, se descarta.
 > - Borrar una sesión borra también sus frases, traducciones y guía de estudio, y olvida "la última sesión" si era esa.
 > - La confirmación para borrar es en línea (sin ventanas emergentes), en la frase o en la tarjeta de la sesión.
+
+## Siguientes mejoras para estudiar
+
+Prioridades acordadas después de la fase 1, para que la app pase de registro de lectura a herramienta de estudio:
+
+1. [x] **Recordar los idiomas de cada sesión** (`feature/session-languages`). Cada sesión guarda su "From" y "To"; una sesión nueva empieza con los idiomas de la más reciente.
+2. [ ] **Contexto de la frase:** campo opcional con la oración o el párrafo, y traducir usando ese contexto.
+3. [ ] **Repetición espaciada** (fase 5).
+4. [ ] **Exportar a Anki** (fase 6), que además sirve de respaldo.
 
 ## Fase 2 — Páginas del libro
 

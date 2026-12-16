@@ -256,6 +256,26 @@ async fn retry_translation(phrase_id: i64, source_lang: String, target_lang: Str
     Ok(())
 }
 
+#[tauri::command]
+async fn get_session_languages(session_id: i64, pool: tauri::State<'_, SqlitePool>) -> Result<repository::SessionLanguages, String> {
+    repository::get_session_languages(&pool, session_id).await.map_err(|e| {
+        error!("Error getting languages of session {}: {}", session_id, e);
+        e.to_string()
+    })
+}
+
+#[tauri::command]
+async fn set_session_languages(session_id: i64, source_lang: String, target_lang: String, pool: tauri::State<'_, SqlitePool>) -> Result<(), String> {
+    match repository::set_session_languages(&pool, session_id, &source_lang, &target_lang).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(format!("Session {} not found", session_id)),
+        Err(e) => {
+            error!("Error saving languages of session {}: {}", session_id, e);
+            Err(e)
+        }
+    }
+}
+
 /// Changes a phrase's text and translates it again.
 #[tauri::command]
 async fn update_phrase(phrase_id: i64, text: String, source_lang: String, target_lang: String, provider: String, api_key: String, app: tauri::AppHandle, pool: tauri::State<'_, SqlitePool>) -> Result<(), String> {
@@ -467,7 +487,7 @@ pub fn run() {
 
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![create_session, get_sessions, save_phrase, get_phrases, toggle_favorite, get_user_guid, get_settings, save_settings, get_secret_storage, get_last_session, set_last_session, retry_translation, open_logs_folder, finish_session, get_review_phrases, reorder_phrases, get_study_guide, generate_study_guide, update_phrase, delete_phrase, update_session, delete_session])
+        .invoke_handler(tauri::generate_handler![create_session, get_sessions, save_phrase, get_phrases, toggle_favorite, get_user_guid, get_settings, save_settings, get_secret_storage, get_last_session, set_last_session, retry_translation, open_logs_folder, finish_session, get_review_phrases, reorder_phrases, get_study_guide, generate_study_guide, update_phrase, delete_phrase, update_session, delete_session, get_session_languages, set_session_languages])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

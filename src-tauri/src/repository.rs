@@ -46,8 +46,16 @@ pub async fn create_session(
     init_page: Option<i64>, 
     finish_page: Option<i64>
 ) -> Result<i64, sqlx::Error> {
+    // A new session starts with the languages of the most recently active session,
+    // so a reader who always reads in the same languages doesn't have to pick them again.
     let result = sqlx::query(
-        "INSERT INTO sessions (name, description, init_page, finish_page) VALUES (?, ?, ?, ?)"
+        "INSERT INTO sessions (name, description, init_page, finish_page, source_lang, target_lang) \
+         SELECT ?, ?, ?, ?, langs.source_lang, langs.target_lang \
+         FROM (SELECT NULL) LEFT JOIN (\
+             SELECT source_lang, target_lang FROM sessions \
+             WHERE source_lang IS NOT NULL AND target_lang IS NOT NULL \
+             ORDER BY updated_at DESC, id DESC LIMIT 1\
+         ) AS langs"
     )
     .bind(name)
     .bind(description)
@@ -102,6 +110,58 @@ pub async fn get_last_session(pool: &SqlitePool) -> Result<Option<Session>, sqlx
     ))
     .fetch_optional(pool)
     .await
+}
+
+pub const DEFAULT_SOURCE_LANG: &str = "ES";
+pub const DEFAULT_TARGET_LANG: &str = "EN-US";
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct SessionLanguages {
+    pub source_lang: String,
+    pub target_lang: String,
+}
+
+/// The languages to capture with in a session: its own, else those of the most recently
+/// active session that has some, else the defaults (Spanish → English).
+pub async fn get_session_languages(pool: &SqlitePool, session_id: i64) -> Result<SessionLanguages, sqlx::Error> {
+    let own: Option<(Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT source_lang, target_lang FROM sessions WHERE id = ?")
+            .bind(session_id)
+            .fetch_optional(pool)
+            .await?;
+    if let Some((Some(source_lang), Some(target_lang))) = own {
+        return Ok(SessionLanguages { source_lang, target_lang });
+    }
+    let recent: Option<(String, String)> = sqlx::query_as(
+        "SELECT source_lang, target_lang FROM sessions \
+         WHERE source_lang IS NOT NULL AND target_lang IS NOT NULL \
+         ORDER BY updated_at DESC, id DESC LIMIT 1"
+    )
+    .fetch_optional(pool)
+    .await?;
+    Ok(match recent {
+        Some((source_lang, target_lang)) => SessionLanguages { source_lang, target_lang },
+        None => SessionLanguages {
+            source_lang: DEFAULT_SOURCE_LANG.into(),
+            target_lang: DEFAULT_TARGET_LANG.into(),
+        },
+    })
+}
+
+/// Remembers the languages chosen for a session. Returns false if it does not exist.
+pub async fn set_session_languages(pool: &SqlitePool, session_id: i64, source_lang: &str, target_lang: &str) -> Result<bool, String> {
+    let valid = |code: &str| !code.is_empty() && code.len() <= 10 && code.chars().all(|c| c.is_ascii_alphabetic() || c == '-');
+    if !valid(source_lang) || !valid(target_lang) {
+        return Err(format!("Invalid language code: {} → {}", source_lang, target_lang));
+    }
+    let result = sqlx::query("UPDATE sessions SET source_lang = ?, target_lang = ? WHERE id = ?")
+        .bind(source_lang)
+        .bind(target_lang)
+        .bind(session_id)
+        .execute(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(result.rows_affected() > 0)
 }
 
 /// Renames a session and changes its description. Returns false if it does not exist.
@@ -555,6 +615,62 @@ mod tests {
     async fn get_phrase_returns_none_for_missing_id() {
         let pool = test_pool().await;
         assert!(get_phrase(&pool, 9999).await.unwrap().is_none());
+    }
+
+    fn langs(source: &str, target: &str) -> SessionLanguages {
+        SessionLanguages { source_lang: source.into(), target_lang: target.into() }
+    }
+
+    #[tokio::test]
+    async fn session_languages_default_to_spanish_english() {
+        let pool = test_pool().await;
+        let s = create_session(&pool, "S", None, None, None).await.unwrap();
+        assert_eq!(get_session_languages(&pool, s).await.unwrap(), langs("ES", "EN-US"));
+    }
+
+    #[tokio::test]
+    async fn session_languages_are_remembered_per_session() {
+        let pool = test_pool().await;
+        let a = create_session(&pool, "A", None, None, None).await.unwrap();
+        let b = create_session(&pool, "B", None, None, None).await.unwrap();
+        assert!(set_session_languages(&pool, a, "EN", "ES").await.unwrap());
+        assert!(set_session_languages(&pool, b, "FR", "PT-BR").await.unwrap());
+
+        assert_eq!(get_session_languages(&pool, a).await.unwrap(), langs("EN", "ES"));
+        assert_eq!(get_session_languages(&pool, b).await.unwrap(), langs("FR", "PT-BR"));
+    }
+
+    #[tokio::test]
+    async fn new_sessions_start_with_the_most_recent_languages() {
+        let pool = test_pool().await;
+        let old = create_session(&pool, "Old", None, None, None).await.unwrap();
+        set_session_languages(&pool, old, "IT", "ES").await.unwrap();
+        save_phrase(&pool, old, "ciao").await.unwrap(); // most recently active
+
+        let new = create_session(&pool, "New", None, None, None).await.unwrap();
+        assert_eq!(get_session_languages(&pool, new).await.unwrap(), langs("IT", "ES"));
+        // Copied at creation: changing the old session later does not change the new one.
+        set_session_languages(&pool, old, "FR", "ES").await.unwrap();
+        assert_eq!(get_session_languages(&pool, new).await.unwrap(), langs("IT", "ES"));
+    }
+
+    #[tokio::test]
+    async fn older_sessions_without_languages_use_the_most_recent_ones() {
+        let pool = test_pool().await;
+        let legacy = create_session(&pool, "Legacy", None, None, None).await.unwrap();
+        let other = create_session(&pool, "Other", None, None, None).await.unwrap();
+        set_session_languages(&pool, other, "EN", "ES").await.unwrap();
+        assert_eq!(get_session_languages(&pool, legacy).await.unwrap(), langs("EN", "ES"));
+    }
+
+    #[tokio::test]
+    async fn set_session_languages_validates_codes() {
+        let pool = test_pool().await;
+        let s = create_session(&pool, "S", None, None, None).await.unwrap();
+        assert!(set_session_languages(&pool, s, "", "ES").await.is_err());
+        assert!(set_session_languages(&pool, s, "EN'; DROP", "ES").await.is_err());
+        assert!(!set_session_languages(&pool, 9999, "EN", "ES").await.unwrap());
+        assert_eq!(get_session_languages(&pool, s).await.unwrap(), langs("ES", "EN-US"));
     }
 
     async fn translation_count(pool: &SqlitePool) -> i64 {

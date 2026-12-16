@@ -17,6 +17,29 @@
   
   let sourceLang = $state("ES");
   let targetLang = $state("EN-US");
+  // Languages are remembered per session; this is set once they are loaded, so the
+  // defaults above are never saved over the session's own languages.
+  let savedLangs: string | null = $state(null);
+
+  async function loadLanguages(sessionId: number) {
+    try {
+      const langs: { source_lang: string; target_lang: string } = await invoke("get_session_languages", { sessionId });
+      sourceLang = langs.source_lang;
+      targetLang = langs.target_lang;
+    } catch (err) {
+      logError(`Failed to load session languages: ${err}`);
+    }
+    savedLangs = `${sourceLang}|${targetLang}`;
+  }
+
+  $effect(() => {
+    const current = `${sourceLang}|${targetLang}`;
+    const session = appSettings.activeSession;
+    if (savedLangs === null || !session || current === savedLangs) return;
+    savedLangs = current;
+    invoke("set_session_languages", { sessionId: session.id, sourceLang, targetLang })
+      .catch((err) => logError(`Failed to save session languages: ${err}`));
+  });
 
   onMount(async () => {
     if (!appSettings.activeSession) {
@@ -25,7 +48,7 @@
       // Remember this session for "Continue With the Last Session".
       invoke("set_last_session", { sessionId: appSettings.activeSession.id })
         .catch((err) => logError(`Failed to save last session: ${err}`));
-      await loadPhrases();
+      await Promise.all([loadLanguages(appSettings.activeSession.id), loadPhrases()]);
       unlisten = await listen('translations-ready', () => {
         loadPhrases();
       });
