@@ -9,7 +9,7 @@
   import { error as logError, info } from "@tauri-apps/plugin-log";
 
   type Translation = { id: number, phrase_id: number, language_code: string, translated_text: string, created_at: string };
-  type PhraseWithTranslations = { id: number, session_id: number, phrase: string, created_at: string, translations: Translation[] };
+  type PhraseWithTranslations = { id: number, session_id: number, phrase: string, created_at: string, translation_error: string | null, translations: Translation[] };
 
   let phrase = $state("");
   let savedPhrases: Array<PhraseWithTranslations> = $state([]);
@@ -83,6 +83,30 @@
     capturer.schedule(phrase);
   }
 
+  const providerName = $derived(appSettings.translationProvider === "claude" ? "Claude" : "Gemini");
+  const missingKey = $derived(!activeApiKey().trim());
+  let retrying: Set<number> = $state(new Set());
+
+  async function retryTranslation(phraseId: number) {
+    retrying = new Set(retrying).add(phraseId);
+    try {
+      await invoke("retry_translation", {
+        phraseId,
+        sourceLang,
+        targetLang,
+        provider: appSettings.translationProvider,
+        apiKey: activeApiKey()
+      });
+      await loadPhrases();
+    } catch (err) {
+      logError(`Failed to retry translation: ${err}`);
+    } finally {
+      const next = new Set(retrying);
+      next.delete(phraseId);
+      retrying = next;
+    }
+  }
+
   function goBack() {
     goto('/');
   }
@@ -95,6 +119,13 @@
       <h2 class="session-title">{appSettings.activeSession.name}</h2>
       <div style="width: 100px;"></div> <!-- Spacer -->
     </nav>
+
+    {#if missingKey}
+      <div class="key-warning" role="alert">
+        No {providerName} API key is set, so phrases will be saved but not translated.
+        <button type="button" onclick={() => goto('/settings')}>Open Settings</button>
+      </div>
+    {/if}
 
     <div class="lang-selector-row">
       <div class="lang-group">
@@ -142,6 +173,11 @@
                       <span class="lang-badge">{t.language_code}</span> {t.translated_text}
                     </div>
                   {/each}
+                </div>
+              {:else if sp.translation_error && !retrying.has(sp.id)}
+                <div class="translation-error" role="alert">
+                  <span>⚠️ {sp.translation_error}</span>
+                  <button type="button" class="retry-btn" onclick={() => retryTranslation(sp.id)}>Retry</button>
                 </div>
               {:else}
                 <div class="translating-text">Translating...</div>
@@ -219,6 +255,34 @@
   color: var(--purple-highlight);
   font-style: italic;
   animation: pulse 1.5s infinite alternate;
+}
+.key-warning {
+  max-width: 560px;
+  margin: 0 auto 10px auto;
+  padding: 10px 14px;
+  border-radius: 10px;
+  border: 1px solid rgba(251, 191, 36, 0.4);
+  background: rgba(251, 191, 36, 0.1);
+  color: #fbbf24;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  text-align: left;
+}
+.translation-error {
+  margin-top: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 0.9em;
+  color: #f87171;
+}
+.retry-btn {
+  flex-shrink: 0;
+  padding: 4px 12px;
+  font-size: 0.9em;
 }
 @keyframes pulse {
   from { opacity: 0.6; }

@@ -79,7 +79,7 @@ async fn translate_with_gemini(client: &Client, api_key: &str, system: &str, tex
     let resp: serde_json::Value = client.post(&url)
         .header("x-goog-api-key", api_key)
         .json(&body)
-        .send().await.map_err(|e| format!("Gemini request error: {}", e))?
+        .send().await.map_err(|e| format!("Could not reach Gemini: {}", e))?
         .json().await.map_err(|e| format!("Gemini response was not JSON: {}", e))?;
     parse_gemini_response(&resp)
 }
@@ -87,7 +87,8 @@ async fn translate_with_gemini(client: &Client, api_key: &str, system: &str, tex
 /// Extracts the translated text from a Gemini generateContent response body.
 fn parse_gemini_response(resp: &serde_json::Value) -> Result<String, String> {
     if let Some(err) = resp.get("error") {
-        return Err(format!("Gemini API error: {}", err));
+        let message = err.get("message").and_then(|m| m.as_str()).unwrap_or("unknown error");
+        return Err(format!("Gemini API error: {}", message));
     }
     resp.pointer("/candidates/0/content/parts/0/text")
         .and_then(|t| t.as_str())
@@ -108,16 +109,78 @@ async fn translate_with_claude(client: &Client, api_key: &str, system: &str, tex
         .header("x-api-key", api_key)
         .header("anthropic-version", "2026-10-21")
         .json(&body)
-        .send().await.map_err(|e| format!("Claude request error: {}", e))?;
+        .send().await.map_err(|e| format!("Could not reach Claude: {}", e))?;
     let status = resp.status().as_u16();
     let json: serde_json::Value = resp.json().await.map_err(|e| format!("Claude response was not JSON: {}", e))?;
     parse_claude_response(status, &json)
 }
 
+/// A short, readable message for a failed Claude request, with a hint for common causes.
+fn claude_http_error(status: u16, json: &serde_json::Value) -> String {
+    let message = json.pointer("/error/message").and_then(|m| m.as_str()).unwrap_or("unknown error");
+    let hint = match status {
+        401 => " Check your Claude API key in Settings.",
+        402 => " Add credits in the Claude Console (Settings → Billing).",
+        429 => " Too many requests; wait a moment and retry.",
+        529 => " Claude is overloaded; retry in a moment.",
+        _ if message.to_lowercase().contains("credit balance") => " Add credits in the Claude Console (Settings → Billing).",
+        _ => "",
+    };
+    format!("Claude API error ({}): {}.{}", status, message.trim_end_matches('.'), hint)
+}
+
+fn provider_label(provider: &str) -> &str {
+    match provider {
+        "claude" => "Claude",
+        "gemini" => "Gemini",
+        other => other,
+    }
+}
+
+/// Translates one phrase in the background and stores the outcome: the translation,
+/// or the reason it failed. Always tells the UI when it is done.
+fn spawn_translation(app: tauri::AppHandle, pool: SqlitePool, phrase_id: i64, phrase: String, source_lang: String, target_lang: String, provider: String, api_key: String) {
+    tauri::async_runtime::spawn(async move {
+        let result = if api_key.trim().is_empty() {
+            Err(format!("No API key set for {}. Add it in Settings, then retry.", provider_label(&provider)))
+        } else {
+            let client = Client::new();
+            let system = system_prompt(&source_lang, &target_lang);
+            match provider.as_str() {
+                "claude" => translate_with_claude(&client, api_key.trim(), &system, &phrase).await,
+                "gemini" => translate_with_gemini(&client, api_key.trim(), &system, &phrase).await,
+                other => Err(format!("Unknown translation provider '{}'", other)),
+            }
+        };
+
+        let outcome = match result {
+            Ok(translated) => repository::save_translation(&pool, phrase_id, &target_lang, &translated).await
+                .map(|_| ())
+                .map_err(|e| format!("Could not save the translation: {}", e)),
+            Err(e) => Err(e),
+        };
+        let stored = match &outcome {
+            Ok(()) => repository::set_translation_error(&pool, phrase_id, None).await,
+            Err(e) => {
+                error!("Translation failed for phrase {}: {}", phrase_id, e);
+                repository::set_translation_error(&pool, phrase_id, Some(e)).await
+            }
+        };
+        if let Err(e) = stored {
+            error!("Could not record the translation status of phrase {}: {}", phrase_id, e);
+        }
+
+        // Always notify the UI, even on failure, so it can stop waiting.
+        app.emit("translations-ready", phrase_id).unwrap_or_else(|e| {
+            error!("Failed to emit translations-ready event: {}", e);
+        });
+    });
+}
+
 /// Extracts the translated text from a Claude Messages API response (HTTP status + body).
 fn parse_claude_response(status: u16, json: &serde_json::Value) -> Result<String, String> {
     if !(200..300).contains(&status) {
-        return Err(format!("Claude API error ({}): {}", status, json.get("error").unwrap_or(json)));
+        return Err(claude_http_error(status, json));
     }
     if json.get("stop_reason").and_then(|s| s.as_str()) == Some("refusal") {
         return Err(format!("Claude declined to translate: {}", json.get("stop_details").unwrap_or(&serde_json::Value::Null)));
@@ -141,37 +204,33 @@ async fn save_phrase(session_id: i64, phrase: String, source_lang: String, targe
         e.to_string()
     })?;
 
-    let pool_clone = pool.inner().clone();
-
-    tauri::async_runtime::spawn(async move {
-        let result = if api_key.trim().is_empty() {
-            Err(format!("No API key set for provider '{}'", provider))
-        } else {
-            let client = Client::new();
-            let system = system_prompt(&source_lang, &target_lang);
-            match provider.as_str() {
-                "claude" => translate_with_claude(&client, api_key.trim(), &system, &phrase).await,
-                "gemini" => translate_with_gemini(&client, api_key.trim(), &system, &phrase).await,
-                other => Err(format!("Unknown translation provider '{}'", other)),
-            }
-        };
-
-        match result {
-            Ok(translated) => {
-                if let Err(e) = repository::save_translation(&pool_clone, phrase_id, &target_lang, &translated).await {
-                    error!("Failed to save translation {}: {}", target_lang, e);
-                }
-            }
-            Err(e) => error!("Translation failed for phrase {}: {}", phrase_id, e),
-        }
-
-        // Always notify the UI, even on failure, so it can stop waiting.
-        app.emit("translations-ready", phrase_id).unwrap_or_else(|e| {
-            error!("Failed to emit translations-ready event: {}", e);
-        });
-    });
+    spawn_translation(app, pool.inner().clone(), phrase_id, phrase, source_lang, target_lang, provider, api_key);
 
     Ok(phrase_id)
+}
+
+/// Tries again to translate a phrase whose translation failed.
+#[tauri::command]
+async fn retry_translation(phrase_id: i64, source_lang: String, target_lang: String, provider: String, api_key: String, app: tauri::AppHandle, pool: tauri::State<'_, SqlitePool>) -> Result<(), String> {
+    let phrase = repository::get_phrase(&pool, phrase_id).await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("Phrase {} not found", phrase_id))?;
+    info!("Retrying translation for phrase {}", phrase_id);
+    // Clear the old error so the UI shows "Translating..." again.
+    repository::set_translation_error(&pool, phrase_id, None).await.map_err(|e| e.to_string())?;
+    spawn_translation(app, pool.inner().clone(), phrase_id, phrase.phrase, source_lang, target_lang, provider, api_key);
+    Ok(())
+}
+
+/// Opens the folder that holds the app's log file and returns its path.
+#[tauri::command]
+fn open_logs_folder(app: tauri::AppHandle) -> Result<String, String> {
+    use tauri_plugin_opener::OpenerExt;
+    let dir = app.path().app_log_dir().map_err(|e| e.to_string())?;
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.to_string_lossy().to_string();
+    app.opener().open_path(path.clone(), None::<&str>).map_err(|e| e.to_string())?;
+    Ok(path)
 }
 
 #[tauri::command]
@@ -208,7 +267,8 @@ fn get_secret_storage() -> &'static str {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_log::Builder::new().build())
+        // Info and above only: the database and HTTP libraries are very chatty at debug level.
+        .plugin(tauri_plugin_log::Builder::new().level(log::LevelFilter::Info).build())
         .setup(|app| {
             let app_data_dir = app.path().app_data_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
             let pool = tauri::async_runtime::block_on(async {
@@ -216,6 +276,11 @@ pub fn run() {
             });
             if let Err(e) = tauri::async_runtime::block_on(secrets::migrate_plaintext_secrets(&pool, &secrets::KeyringStore)) {
                 error!("Could not move API keys to the keyring; they stay in the database for now: {}", e);
+            }
+            match tauri::async_runtime::block_on(repository::mark_interrupted_translations(&pool)) {
+                Ok(0) => {}
+                Ok(n) => info!("Marked {} unfinished translation(s) as interrupted", n),
+                Err(e) => error!("Could not check for unfinished translations: {}", e),
             }
             app.manage(pool);
 
@@ -240,7 +305,7 @@ pub fn run() {
 
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![create_session, get_sessions, save_phrase, get_phrases, toggle_favorite, get_user_guid, get_settings, save_settings, get_secret_storage, get_last_session, set_last_session])
+        .invoke_handler(tauri::generate_handler![create_session, get_sessions, save_phrase, get_phrases, toggle_favorite, get_user_guid, get_settings, save_settings, get_secret_storage, get_last_session, set_last_session, retry_translation, open_logs_folder])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
@@ -266,7 +331,7 @@ mod tests {
     fn gemini_reports_api_error() {
         let resp = json!({"error": {"code": 400, "message": "API key not valid"}});
         let err = parse_gemini_response(&resp).unwrap_err();
-        assert!(err.starts_with("Gemini API error"), "{err}");
+        assert_eq!(err, "Gemini API error: API key not valid");
     }
 
     #[test]
@@ -297,7 +362,14 @@ mod tests {
     fn claude_reports_http_error() {
         let resp = json!({"type": "error", "error": {"type": "authentication_error", "message": "invalid x-api-key"}});
         let err = parse_claude_response(401, &resp).unwrap_err();
-        assert!(err.contains("401") && err.contains("authentication_error"), "{err}");
+        assert_eq!(err, "Claude API error (401): invalid x-api-key. Check your Claude API key in Settings.");
+    }
+
+    #[test]
+    fn claude_low_credit_gets_a_billing_hint() {
+        let resp = json!({"type": "error", "error": {"type": "invalid_request_error", "message": "Your credit balance is too low to access the Anthropic API."}});
+        let err = parse_claude_response(400, &resp).unwrap_err();
+        assert!(err.contains("credit balance is too low") && err.contains("Billing"), "{err}");
     }
 
     #[test]
