@@ -2,10 +2,12 @@
   import { invoke } from "@tauri-apps/api/core";
   import { onMount } from "svelte";
   import { goto } from "$app/navigation";
+  import { page } from "$app/state";
   import { fly, fade } from "svelte/transition";
   import { error as logError } from "@tauri-apps/plugin-log";
   import { appSettings, activeApiKey } from "$lib/settings.svelte";
   import { EXPLAIN_LANGUAGES, languageName, mostCommonLanguage, moveItem, shuffled } from "$lib/review";
+  import SpacedReview from "$lib/SpacedReview.svelte";
 
   type Translation = { id: number; language_code: string; translated_text: string };
   type ReviewPhrase = { id: number; phrase: string; translation_error: string | null; context: string | null; translations: Translation[] };
@@ -15,7 +17,7 @@
   };
   type StudyGuideResponse = { guide: StudyGuide; provider: string; created_at: string };
 
-  let tab: "reading" | "cards" | "guide" = $state("reading");
+  let tab: "reading" | "cards" | "spaced" | "guide" = $state("reading");
   let phrases: ReviewPhrase[] = $state([]);
   let loadError = $state("");
 
@@ -34,10 +36,13 @@
   let generating = $state(false);
   let guideError = $state("");
 
+  // "/review?scope=all" is today's spaced review across every session; otherwise one session.
+  const allSessions = page.url.searchParams.get("scope") === "all";
   const session = appSettings.activeSession;
   const providerName = $derived(appSettings.translationProvider === "claude" ? "Claude" : "Gemini");
 
   onMount(async () => {
+    if (allSessions) return;
     if (!session) {
       goto("/");
       return;
@@ -136,7 +141,14 @@
 <svelte:window onkeydown={onKeyDown} />
 
 <main class="container" in:fly={{ y: 30, duration: 400 }} out:fade={{ duration: 200 }}>
-  {#if session}
+  {#if allSessions}
+    <nav class="navbar">
+      <button class="back-btn" onclick={() => goto("/")}>&larr; Home</button>
+      <h2 class="session-title">Today's review</h2>
+    </nav>
+    <p class="subtitle">Phrases due from every session</p>
+    <SpacedReview sessionId={null} />
+  {:else if session}
     <nav class="navbar">
       <button class="back-btn" onclick={() => goto("/")}>&larr; Home</button>
       <h2 class="session-title">{session.name}</h2>
@@ -148,6 +160,7 @@
     <div class="tabs" role="tablist">
       <button role="tab" class:active={tab === "reading"} aria-selected={tab === "reading"} onclick={() => (tab = "reading")}>Reading</button>
       <button role="tab" class:active={tab === "cards"} aria-selected={tab === "cards"} onclick={() => { tab = "cards"; startCards(false); }}>Cards</button>
+      <button role="tab" class:active={tab === "spaced"} aria-selected={tab === "spaced"} onclick={() => (tab = "spaced")}>Spaced review</button>
       <button role="tab" class:active={tab === "guide"} aria-selected={tab === "guide"} onclick={() => (tab = "guide")}>Study guide</button>
     </div>
 
@@ -186,6 +199,8 @@
           </li>
         {/each}
       </ol>
+    {:else if tab === "spaced"}
+      <SpacedReview sessionId={session.id} />
     {:else if tab === "cards"}
       <div class="cards">
         <div class="card-controls">

@@ -9,12 +9,18 @@
   let newSessionName = $state("");
   let newSessionDesc = $state("");
   let lastSession: Session | null = $state(null);
+  let dueCount = $state(0);
 
   onMount(async () => {
     try {
       lastSession = await invoke("get_last_session");
     } catch (err) {
       logError(`Failed to load last session: ${err}`);
+    }
+    try {
+      dueCount = await invoke("count_due_reviews", { sessionId: null });
+    } catch (err) {
+      logError(`Failed to count due reviews: ${err}`);
     }
   });
 
@@ -74,6 +80,13 @@
     </div>
   {/if}
   
+  {#if dueCount > 0}
+    <div class="due">
+      <p>You have <strong>{dueCount}</strong> phrase{dueCount === 1 ? "" : "s"} to review today.</p>
+      <button type="button" onclick={() => goto('/review?scope=all')}>Review now</button>
+    </div>
+  {/if}
+
   <hr style="margin: 30px auto; width: 50%; border-color: #ddd;" />
 
   <h2>Create New Session</h2>
@@ -118,6 +131,19 @@
 .continue-name {
   opacity: 0.7;
 }
+.due {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 16px;
+  margin: 24px auto 0;
+  padding: 12px 20px;
+  border-radius: 16px;
+  border: 1px solid var(--purple-border);
+  background: var(--purple-panel);
+}
+.due p { margin: 0; }
+.due strong { color: var(--purple-highlight); }
 .row {
   display: flex;
   justify-content: center;
