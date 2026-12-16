@@ -6,6 +6,7 @@ export interface Session {
   name: string;
   description: string | null;
   is_favorite?: boolean;
+  finished_at?: string | null;
   created_at: string;
 }
 

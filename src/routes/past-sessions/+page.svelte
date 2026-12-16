@@ -33,6 +33,12 @@
     }
   }
 
+  function reviewSession(session: Session, event: Event) {
+    event.stopPropagation();
+    appSettings.activeSession = session;
+    goto('/review');
+  }
+
   function selectSession(session: Session) {
     appSettings.activeSession = session;
     goto('/capture');
@@ -58,11 +64,13 @@
             <div class="session-name">
               <strong>{session.name}</strong>
               <small class="date-badge">{new Date(session.created_at + 'Z').toLocaleDateString()}</small>
+              {#if session.finished_at}<small class="finished-badge">Finished</small>{/if}
             </div>
             {#if session.description}
               <p class="session-desc">{session.description}</p>
             {/if}
           </div>
+          <button type="button" class="review-btn" onclick={(e) => reviewSession(session, e)}>Review</button>
           <button type="button" class="star-btn" onclick={(e) => toggleFavorite(session, e)} title={session.is_favorite ? "Remove from favorites" : "Add to favorites"}>
             {#if session.is_favorite}
               <span style="color: #fbbf24; font-size: 1.5em; line-height: 1;">★</span>
@@ -116,6 +124,19 @@
   align-items: baseline;
   gap: 12px;
   font-size: 1.1em;
+}
+.finished-badge {
+  color: #34d399;
+  font-size: 0.75em;
+  background-color: rgba(52, 211, 153, 0.12);
+  padding: 2px 6px;
+  border-radius: 4px;
+}
+.review-btn {
+  margin-left: auto;
+  margin-right: 8px;
+  padding: 4px 12px;
+  font-size: 0.9em;
 }
 .date-badge {
   color: var(--purple-highlight);
