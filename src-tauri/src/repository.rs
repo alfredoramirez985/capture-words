@@ -104,6 +104,40 @@ pub async fn get_last_session(pool: &SqlitePool) -> Result<Option<Session>, sqlx
     .await
 }
 
+/// Renames a session and changes its description. Returns false if it does not exist.
+pub async fn update_session(pool: &SqlitePool, id: i64, name: &str, description: Option<&str>) -> Result<bool, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("The session name cannot be empty".into());
+    }
+    let description = description.map(str::trim).filter(|d| !d.is_empty());
+    let result = sqlx::query("UPDATE sessions SET name = ?, description = ? WHERE id = ?")
+        .bind(name)
+        .bind(description)
+        .bind(id)
+        .execute(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// Deletes a session with its phrases, translations and study guide (ON DELETE CASCADE).
+/// If it was the last session opened, that setting is cleared too.
+pub async fn delete_session(pool: &SqlitePool, id: i64) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let result = sqlx::query("DELETE FROM sessions WHERE id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM settings WHERE key = ? AND value = ?")
+        .bind(LAST_SESSION_KEY)
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(result.rows_affected() > 0)
+}
+
 pub async fn toggle_favorite_session(pool: &SqlitePool, session_id: i64, is_favorite: bool) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE sessions SET is_favorite = ? WHERE id = ?")
         .bind(is_favorite)
@@ -240,6 +274,47 @@ async fn with_translations(pool: &SqlitePool, phrases: Vec<Phrase>) -> Result<Ve
     }
 
     Ok(result)
+}
+
+/// Changes a phrase's text. Its old translations and error are removed, since they no
+/// longer match; the caller translates it again. Returns the updated phrase, or None
+/// if it does not exist.
+pub async fn update_phrase(pool: &SqlitePool, id: i64, text: &str) -> Result<Option<Phrase>, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("The phrase cannot be empty".into());
+    }
+    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+    let result = sqlx::query("UPDATE phrases SET phrase = ?, translation_error = NULL WHERE id = ?")
+        .bind(text)
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    if result.rows_affected() == 0 {
+        return Ok(None);
+    }
+    sqlx::query("DELETE FROM translations WHERE phrase_id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    sqlx::query("UPDATE sessions SET updated_at = CURRENT_TIMESTAMP WHERE id = (SELECT session_id FROM phrases WHERE id = ?)")
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    get_phrase(pool, id).await.map_err(|e| e.to_string())
+}
+
+/// Deletes a phrase and its translations (ON DELETE CASCADE).
+pub async fn delete_phrase(pool: &SqlitePool, id: i64) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query("DELETE FROM phrases WHERE id = ?")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(result.rows_affected() > 0)
 }
 
 pub async fn get_phrase(pool: &SqlitePool, id: i64) -> Result<Option<Phrase>, sqlx::Error> {
@@ -480,6 +555,98 @@ mod tests {
     async fn get_phrase_returns_none_for_missing_id() {
         let pool = test_pool().await;
         assert!(get_phrase(&pool, 9999).await.unwrap().is_none());
+    }
+
+    async fn translation_count(pool: &SqlitePool) -> i64 {
+        sqlx::query_as::<_, (i64,)>("SELECT COUNT(*) FROM translations").fetch_one(pool).await.unwrap().0
+    }
+
+    #[tokio::test]
+    async fn update_phrase_changes_text_and_drops_old_translation_and_error() {
+        let pool = test_pool().await;
+        let s = create_session(&pool, "S", None, None, None).await.unwrap();
+        let id = save_phrase(&pool, s, "helo world").await.unwrap();
+        save_translation(&pool, id, "ES", "hola mundo").await.unwrap();
+        set_translation_error(&pool, id, Some("old error")).await.unwrap();
+
+        let updated = update_phrase(&pool, id, "  hello world  ").await.unwrap().unwrap();
+        assert_eq!(updated.phrase, "hello world");
+        assert_eq!(updated.translation_error, None);
+        assert_eq!(translation_count(&pool).await, 0);
+    }
+
+    #[tokio::test]
+    async fn update_phrase_rejects_empty_text_and_reports_missing_phrase() {
+        let pool = test_pool().await;
+        let s = create_session(&pool, "S", None, None, None).await.unwrap();
+        let id = save_phrase(&pool, s, "texto").await.unwrap();
+
+        assert!(update_phrase(&pool, id, "   ").await.is_err());
+        assert_eq!(get_phrase(&pool, id).await.unwrap().unwrap().phrase, "texto");
+        assert!(update_phrase(&pool, 9999, "x").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn delete_phrase_removes_its_translations_and_nothing_else() {
+        let pool = test_pool().await;
+        let a = create_session(&pool, "A", None, None, None).await.unwrap();
+        let b = create_session(&pool, "B", None, None, None).await.unwrap();
+        let pa = save_phrase(&pool, a, "en A").await.unwrap();
+        let pb = save_phrase(&pool, b, "en B").await.unwrap();
+        save_translation(&pool, pa, "ES", "traducción A").await.unwrap();
+        save_translation(&pool, pb, "ES", "traducción B").await.unwrap();
+
+        assert!(delete_phrase(&pool, pa).await.unwrap());
+        assert!(get_phrase(&pool, pa).await.unwrap().is_none());
+        assert_eq!(translation_count(&pool).await, 1);
+        assert_eq!(get_phrases_with_translations(&pool, b).await.unwrap().len(), 1);
+        assert!(!delete_phrase(&pool, pa).await.unwrap()); // already gone
+    }
+
+    #[tokio::test]
+    async fn update_session_renames_and_validates() {
+        let pool = test_pool().await;
+        let s = create_session(&pool, "Old", Some("desc"), None, None).await.unwrap();
+
+        assert!(update_session(&pool, s, " New name ", Some("  ")).await.unwrap());
+        let session = get_session(&pool, s).await.unwrap().unwrap();
+        assert_eq!(session.name, "New name");
+        assert_eq!(session.description, None);
+
+        assert!(update_session(&pool, s, "  ", None).await.is_err());
+        assert!(!update_session(&pool, 9999, "x", None).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn delete_session_cascades_and_clears_last_session() {
+        let pool = test_pool().await;
+        let keep = create_session(&pool, "Keep", None, None, None).await.unwrap();
+        let gone = create_session(&pool, "Gone", None, None, None).await.unwrap();
+        let p_keep = save_phrase(&pool, keep, "stays").await.unwrap();
+        let p_gone = save_phrase(&pool, gone, "goes").await.unwrap();
+        save_translation(&pool, p_keep, "ES", "se queda").await.unwrap();
+        save_translation(&pool, p_gone, "ES", "se va").await.unwrap();
+        save_study_guide(&pool, gone, "{}", "claude").await.unwrap();
+        set_last_session(&pool, gone).await.unwrap();
+
+        assert!(delete_session(&pool, gone).await.unwrap());
+        assert!(get_session(&pool, gone).await.unwrap().is_none());
+        assert!(get_phrase(&pool, p_gone).await.unwrap().is_none());
+        assert!(get_study_guide(&pool, gone).await.unwrap().is_none());
+        assert_eq!(translation_count(&pool).await, 1);
+        assert!(get_phrase(&pool, p_keep).await.unwrap().is_some());
+        assert!(!get_settings(&pool).await.unwrap().iter().any(|(k, _)| k == LAST_SESSION_KEY));
+    }
+
+    #[tokio::test]
+    async fn delete_session_keeps_last_session_pointing_elsewhere() {
+        let pool = test_pool().await;
+        let a = create_session(&pool, "A", None, None, None).await.unwrap();
+        let b = create_session(&pool, "B", None, None, None).await.unwrap();
+        set_last_session(&pool, a).await.unwrap();
+
+        delete_session(&pool, b).await.unwrap();
+        assert_eq!(get_last_session(&pool).await.unwrap().unwrap().id, a);
     }
 
     #[tokio::test]
