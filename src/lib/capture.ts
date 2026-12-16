@@ -4,6 +4,9 @@
  * It guarantees that one phrase is never saved twice: the pending timer is cancelled
  * before saving, and a second save is ignored while the first one is still running.
  */
+/** Longest context kept with a phrase (a sentence or two); the backend enforces the same limit. */
+export const MAX_CONTEXT_CHARS = 500;
+
 export interface Capturer {
   /** Restart the countdown after each keystroke. Blank text cancels it. */
   schedule(text: string): void;

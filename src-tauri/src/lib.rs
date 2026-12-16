@@ -67,7 +67,19 @@ const CLAUDE_MODEL: &str = "claude-haiku-5-5";
 const GEMINI_MODEL: &str = "gemini-2.5-flash";
 
 fn system_prompt(source_lang: &str, target_lang: &str) -> String {
-    format!("You are a professional translator. Translate the following text from {} to {}. Reply ONLY with the translated text, no quotation marks and no extra conversation.", source_lang, target_lang)
+    format!("You are a professional translator. Translate the text inside <phrase> from {} to {}. \
+             Text inside <context>, when present, shows where the phrase appeared: use it only to choose the meaning and \
+             part of speech the phrase has there, and never translate the context itself. \
+             Reply with only the translation of the phrase: no quotation marks, notes, explanations or corrections.", source_lang, target_lang)
+}
+
+/// The user message for a translation: the phrase, preceded by its context when there is one.
+/// Tags keep the two apart, so the model translates only the phrase.
+fn translation_input(phrase: &str, context: Option<&str>) -> String {
+    match context.map(str::trim).filter(|c| !c.is_empty()) {
+        Some(context) => format!("<context>\n{}\n</context>\n<phrase>\n{}\n</phrase>", context, phrase),
+        None => format!("<phrase>\n{}\n</phrase>", phrase),
+    }
 }
 
 /// Sends one Gemini request. With `json_output`, Gemini is asked to answer in JSON.
@@ -162,16 +174,17 @@ fn provider_label(provider: &str) -> &str {
 
 /// Translates one phrase in the background and stores the outcome: the translation,
 /// or the reason it failed. Always tells the UI when it is done.
-fn spawn_translation(app: tauri::AppHandle, pool: SqlitePool, phrase_id: i64, phrase: String, source_lang: String, target_lang: String, provider: String, api_key: String) {
+fn spawn_translation(app: tauri::AppHandle, pool: SqlitePool, phrase_id: i64, phrase: String, context: Option<String>, source_lang: String, target_lang: String, provider: String, api_key: String) {
     tauri::async_runtime::spawn(async move {
         let result = if api_key.trim().is_empty() {
             Err(format!("No API key set for {}. Add it in Settings, then retry.", provider_label(&provider)))
         } else {
             let client = Client::new();
             let system = system_prompt(&source_lang, &target_lang);
+            let input = translation_input(&phrase, context.as_deref());
             match provider.as_str() {
-                "claude" => translate_with_claude(&client, api_key.trim(), &system, &phrase).await,
-                "gemini" => translate_with_gemini(&client, api_key.trim(), &system, &phrase).await,
+                "claude" => translate_with_claude(&client, api_key.trim(), &system, &input).await,
+                "gemini" => translate_with_gemini(&client, api_key.trim(), &system, &input).await,
                 other => Err(format!("Unknown translation provider '{}'", other)),
             }
         };
@@ -179,7 +192,7 @@ fn spawn_translation(app: tauri::AppHandle, pool: SqlitePool, phrase_id: i64, ph
         // The phrase may have been edited or deleted while it was being translated; then
         // this result is stale, and the newer request (if any) will record its own outcome.
         match repository::get_phrase(&pool, phrase_id).await {
-            Ok(Some(current)) if current.phrase == phrase => {}
+            Ok(Some(current)) if current.phrase == phrase && current.context == context => {}
             Ok(_) => {
                 info!("Discarding a stale translation for phrase {}", phrase_id);
                 return;
@@ -231,14 +244,16 @@ fn parse_claude_response(status: u16, json: &serde_json::Value) -> Result<String
 }
 
 #[tauri::command]
-async fn save_phrase(session_id: i64, phrase: String, source_lang: String, target_lang: String, provider: String, api_key: String, app: tauri::AppHandle, pool: tauri::State<'_, SqlitePool>) -> Result<i64, String> {
+async fn save_phrase(session_id: i64, phrase: String, context: Option<String>, source_lang: String, target_lang: String, provider: String, api_key: String, app: tauri::AppHandle, pool: tauri::State<'_, SqlitePool>) -> Result<i64, String> {
     info!("Saving phrase for session {}", session_id);
-    let phrase_id = repository::save_phrase(&pool, session_id, &phrase).await.map_err(|e| {
+    let phrase_id = repository::save_phrase(&pool, session_id, &phrase, context.as_deref()).await.map_err(|e| {
         error!("Error saving phrase: {}", e);
-        e.to_string()
+        e
     })?;
 
-    spawn_translation(app, pool.inner().clone(), phrase_id, phrase, source_lang, target_lang, provider, api_key);
+    // Translate with the context as stored (trimmed), so the stale-result check matches.
+    let context = repository::normalize_context(context.as_deref())?;
+    spawn_translation(app, pool.inner().clone(), phrase_id, phrase, context, source_lang, target_lang, provider, api_key);
 
     Ok(phrase_id)
 }
@@ -252,7 +267,7 @@ async fn retry_translation(phrase_id: i64, source_lang: String, target_lang: Str
     info!("Retrying translation for phrase {}", phrase_id);
     // Clear the old error so the UI shows "Translating..." again.
     repository::set_translation_error(&pool, phrase_id, None).await.map_err(|e| e.to_string())?;
-    spawn_translation(app, pool.inner().clone(), phrase_id, phrase.phrase, source_lang, target_lang, provider, api_key);
+    spawn_translation(app, pool.inner().clone(), phrase_id, phrase.phrase, phrase.context, source_lang, target_lang, provider, api_key);
     Ok(())
 }
 
@@ -278,15 +293,15 @@ async fn set_session_languages(session_id: i64, source_lang: String, target_lang
 
 /// Changes a phrase's text and translates it again.
 #[tauri::command]
-async fn update_phrase(phrase_id: i64, text: String, source_lang: String, target_lang: String, provider: String, api_key: String, app: tauri::AppHandle, pool: tauri::State<'_, SqlitePool>) -> Result<(), String> {
+async fn update_phrase(phrase_id: i64, text: String, context: Option<String>, source_lang: String, target_lang: String, provider: String, api_key: String, app: tauri::AppHandle, pool: tauri::State<'_, SqlitePool>) -> Result<(), String> {
     info!("Updating phrase {}", phrase_id);
-    let phrase = repository::update_phrase(&pool, phrase_id, &text).await
+    let phrase = repository::update_phrase(&pool, phrase_id, &text, context.as_deref()).await
         .map_err(|e| {
             error!("Error updating phrase {}: {}", phrase_id, e);
             e
         })?
         .ok_or_else(|| format!("Phrase {} not found", phrase_id))?;
-    spawn_translation(app, pool.inner().clone(), phrase_id, phrase.phrase, source_lang, target_lang, provider, api_key);
+    spawn_translation(app, pool.inner().clone(), phrase_id, phrase.phrase, phrase.context, source_lang, target_lang, provider, api_key);
     Ok(())
 }
 
@@ -511,6 +526,27 @@ mod tests {
         assert_eq!(body["max_tokens"], 16000);
         assert_eq!(body["output_config"]["format"], json!({"type": "json_schema", "schema": {"type": "object"}}));
         assert_eq!(body["output_config"]["effort"], "low");
+    }
+
+    #[test]
+    fn translation_input_without_context_is_the_tagged_phrase() {
+        assert_eq!(translation_input("plunges", None), "<phrase>\nplunges\n</phrase>");
+        assert_eq!(translation_input("plunges", Some("   ")), "<phrase>\nplunges\n</phrase>");
+    }
+
+    #[test]
+    fn translation_input_with_context_puts_it_before_the_phrase() {
+        assert_eq!(
+            translation_input("plunges", Some(" The tower plunges into the earth. ")),
+            "<context>\nThe tower plunges into the earth.\n</context>\n<phrase>\nplunges\n</phrase>"
+        );
+    }
+
+    #[test]
+    fn system_prompt_says_to_translate_only_the_phrase() {
+        let p = system_prompt("EN", "ES");
+        assert!(p.contains("never translate the context"));
+        assert!(p.contains("no quotation marks, notes, explanations or corrections"));
     }
 
     #[test]

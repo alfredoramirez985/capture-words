@@ -3,15 +3,17 @@
   import { listen } from "@tauri-apps/api/event";
   import { onMount, onDestroy } from "svelte";
   import { appSettings, activeApiKey } from "$lib/settings.svelte";
-  import { createCapturer } from "$lib/capture";
+  import { createCapturer, MAX_CONTEXT_CHARS } from "$lib/capture";
   import { goto } from "$app/navigation";
   import { fly, fade } from "svelte/transition";
   import { error as logError, info } from "@tauri-apps/plugin-log";
 
   type Translation = { id: number, phrase_id: number, language_code: string, translated_text: string, created_at: string };
-  type PhraseWithTranslations = { id: number, session_id: number, phrase: string, created_at: string, translation_error: string | null, translations: Translation[] };
+  type PhraseWithTranslations = { id: number, session_id: number, phrase: string, created_at: string, translation_error: string | null, context: string | null, translations: Translation[] };
 
   let phrase = $state("");
+  // Optional sentence the phrase comes from; saved with the next phrase, then cleared.
+  let context = $state("");
   let savedPhrases: Array<PhraseWithTranslations> = $state([]);
   let unlisten: () => void;
   
@@ -79,6 +81,7 @@
         await invoke("save_phrase", {
           sessionId: appSettings.activeSession.id,
           phrase: text,
+          context: context.trim() || null,
           sourceLang,
           targetLang,
           provider: appSettings.translationProvider,
@@ -86,7 +89,10 @@
         });
         info(`Successfully captured phrase`);
         // Clear the input only if the user hasn't started typing something new meanwhile.
-        if (phrase.trim() === text) phrase = "";
+        if (phrase.trim() === text) {
+          phrase = "";
+          context = "";
+        }
         await loadPhrases();
       } catch (err) {
         logError(`Failed to save phrase: ${err}`);
@@ -104,6 +110,19 @@
 
   function handleTyping() {
     capturer.schedule(phrase);
+  }
+
+  // Typing a context restarts the countdown, so the phrase isn't saved before the context is done.
+  function handleContextTyping() {
+    if (phrase.trim()) capturer.schedule(phrase);
+  }
+
+  function handleContextKeyDown(event: KeyboardEvent) {
+    // Enter saves, like in the phrase field; Shift+Enter adds a line break.
+    if (event.key === 'Enter' && !event.shiftKey) {
+      event.preventDefault();
+      if (phrase.trim()) capturer.flush(phrase);
+    }
   }
 
   const providerName = $derived(appSettings.translationProvider === "claude" ? "Claude" : "Gemini");
@@ -133,12 +152,14 @@
   // Editing and deleting phrases
   let editingId: number | null = $state(null);
   let editText = $state("");
+  let editContext = $state("");
   let confirmDeleteId: number | null = $state(null);
   let actionError = $state("");
 
   function startEdit(sp: PhraseWithTranslations) {
     editingId = sp.id;
     editText = sp.phrase;
+    editContext = sp.context ?? "";
     confirmDeleteId = null;
     actionError = "";
   }
@@ -146,12 +167,14 @@
   function cancelEdit() {
     editingId = null;
     editText = "";
+    editContext = "";
   }
 
   async function saveEdit(sp: PhraseWithTranslations) {
     const text = editText.trim();
     if (!text) return;
-    if (text === sp.phrase) {
+    const newContext = editContext.trim();
+    if (text === sp.phrase && newContext === (sp.context ?? "")) {
       cancelEdit();
       return;
     }
@@ -160,6 +183,7 @@
       await invoke("update_phrase", {
         phraseId: sp.id,
         text,
+        context: newContext || null,
         sourceLang,
         targetLang,
         provider: appSettings.translationProvider,
@@ -174,7 +198,7 @@
   }
 
   function handleEditKeyDown(event: KeyboardEvent, sp: PhraseWithTranslations) {
-    if (event.key === "Enter") {
+    if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
       saveEdit(sp);
     } else if (event.key === "Escape") {
@@ -266,6 +290,19 @@
     <div class="row" style="margin-top: 40px;">
       <input id="phrase-input" placeholder="Start typing a phrase..." bind:value={phrase} oninput={handleTyping} onkeydown={handleKeyDown} style="width: 400px; padding: 1em; font-size: 1.2em;" />
     </div>
+    <div class="context-box">
+      <textarea
+        id="context-input"
+        aria-label="Context (optional)"
+        placeholder="Context (optional): the sentence where the phrase appears, to translate it with the right meaning"
+        rows="2"
+        maxlength={MAX_CONTEXT_CHARS}
+        bind:value={context}
+        oninput={handleContextTyping}
+        onkeydown={handleContextKeyDown}
+      ></textarea>
+      <small class="context-count" class:near-limit={context.length > MAX_CONTEXT_CHARS * 0.9}>{context.length}/{MAX_CONTEXT_CHARS} · a sentence or two</small>
+    </div>
     
     <div style="margin-top: 40px; text-align: left; max-width: 500px; margin-left: auto; margin-right: auto;">
       <h3 style="text-align: center;">Captured so far:</h3>
@@ -288,7 +325,16 @@
                   <button type="button" class="small-btn" onclick={() => saveEdit(sp)} disabled={!editText.trim()}>Save</button>
                   <button type="button" class="small-btn" onclick={cancelEdit}>Cancel</button>
                 </div>
-                <small class="edit-hint">Enter to save · Esc to cancel · It will be translated again</small>
+                <textarea
+                  class="edit-context"
+                  aria-label="Edit context"
+                  placeholder="Context (optional)"
+                  rows="2"
+                  maxlength={MAX_CONTEXT_CHARS}
+                  bind:value={editContext}
+                  onkeydown={(e) => handleEditKeyDown(e, sp)}
+                ></textarea>
+                <small class="edit-hint">Enter to save · Shift+Enter for a new line · Esc to cancel · It will be translated again</small>
               {:else}
                 <div class="phrase-header">
                   <strong>{sp.phrase}</strong>
@@ -298,6 +344,9 @@
                     <button type="button" class="icon-btn" title="Delete phrase" aria-label="Delete phrase" onclick={() => { confirmDeleteId = sp.id; editingId = null; }}>🗑</button>
                   </div>
                 </div>
+              {/if}
+              {#if sp.context && editingId !== sp.id}
+                <p class="phrase-context">“{sp.context}”</p>
               {/if}
               {#if confirmDeleteId === sp.id}
                 <div class="confirm-row" role="alert">
@@ -354,6 +403,24 @@
 .lang-group { display: flex; align-items: center; gap: 8px; }
 .lang-group select { min-width: 120px; }
 .row { display: flex; justify-content: center; }
+.context-box { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; width: 400px; max-width: 90vw; margin: 12px auto 0; }
+.context-box textarea, .edit-context {
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  font: inherit;
+  font-size: 0.95em;
+  padding: 0.6em 0.8em;
+}
+.edit-context { margin-top: 8px; }
+.context-count { color: var(--text-muted); font-size: 0.8em; }
+.context-count.near-limit { color: #fbbf24; }
+.phrase-context {
+  margin: 6px 0 0;
+  font-size: 0.85em;
+  font-style: italic;
+  color: var(--text-muted);
+}
 .phrase-item {
   padding: 16px;
   border-bottom: 1px solid var(--purple-border);

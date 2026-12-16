@@ -37,6 +37,28 @@ pub struct Phrase {
     pub phrase: String,
     pub created_at: String,
     pub translation_error: Option<String>,
+    pub context: Option<String>,
+}
+
+const PHRASE_COLUMNS: &str = "id, session_id, phrase, created_at, translation_error, context";
+
+/// Longest context kept with a phrase: enough for a sentence or two. Keeping it short keeps
+/// the app a study tool for brief quotes, not a way to copy a book.
+pub const MAX_CONTEXT_CHARS: usize = 500;
+
+/// Trims a context; empty becomes None, and one longer than MAX_CONTEXT_CHARS is rejected.
+pub fn normalize_context(context: Option<&str>) -> Result<Option<String>, String> {
+    let Some(text) = context.map(str::trim).filter(|t| !t.is_empty()) else {
+        return Ok(None);
+    };
+    let chars = text.chars().count();
+    if chars > MAX_CONTEXT_CHARS {
+        return Err(format!(
+            "The context is too long ({} characters). Keep it to a sentence or two, at most {} characters.",
+            chars, MAX_CONTEXT_CHARS
+        ));
+    }
+    Ok(Some(text.to_string()))
 }
 
 pub async fn create_session(
@@ -207,30 +229,35 @@ pub async fn toggle_favorite_session(pool: &SqlitePool, session_id: i64, is_favo
     Ok(())
 }
 
-pub async fn save_phrase(pool: &SqlitePool, session_id: i64, phrase: &str) -> Result<i64, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+pub async fn save_phrase(pool: &SqlitePool, session_id: i64, phrase: &str, context: Option<&str>) -> Result<i64, String> {
+    let context = normalize_context(context)?;
+    let db = |e: sqlx::Error| e.to_string();
+    let mut tx = pool.begin().await.map_err(db)?;
     let result = sqlx::query(
-        "INSERT INTO phrases (session_id, phrase) VALUES (?, ?)"
+        "INSERT INTO phrases (session_id, phrase, context) VALUES (?, ?, ?)"
     )
     .bind(session_id)
     .bind(phrase)
+    .bind(context)
     .execute(&mut *tx)
-    .await?;
+    .await
+    .map_err(db)?;
 
     // Mark the session as active now, so "recent" ordering follows activity.
     // Capturing into a finished session reopens it.
     sqlx::query("UPDATE sessions SET updated_at = CURRENT_TIMESTAMP, finished_at = NULL WHERE id = ?")
         .bind(session_id)
         .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
+        .await
+        .map_err(db)?;
+    tx.commit().await.map_err(db)?;
 
     Ok(result.last_insert_rowid())
 }
 
 pub async fn get_phrases_with_translations(pool: &SqlitePool, session_id: i64) -> Result<Vec<PhraseWithTranslations>, sqlx::Error> {
     let phrases = sqlx::query_as::<_, Phrase>(
-        "SELECT id, session_id, phrase, created_at, translation_error FROM phrases WHERE session_id = ? ORDER BY created_at DESC"
+        &format!("SELECT {} FROM phrases WHERE session_id = ? ORDER BY created_at DESC", PHRASE_COLUMNS)
     )
     .bind(session_id)
     .fetch_all(pool)
@@ -242,8 +269,7 @@ pub async fn get_phrases_with_translations(pool: &SqlitePool, session_id: i64) -
 /// the order they were captured in. Phrases added after a reorder go at the end.
 pub async fn get_review_phrases(pool: &SqlitePool, session_id: i64) -> Result<Vec<PhraseWithTranslations>, sqlx::Error> {
     let phrases = sqlx::query_as::<_, Phrase>(
-        "SELECT id, session_id, phrase, created_at, translation_error FROM phrases WHERE session_id = ? \
-         ORDER BY position IS NULL, position, id"
+        &format!("SELECT {} FROM phrases WHERE session_id = ? ORDER BY position IS NULL, position, id", PHRASE_COLUMNS)
     )
     .bind(session_id)
     .fetch_all(pool)
@@ -336,17 +362,19 @@ async fn with_translations(pool: &SqlitePool, phrases: Vec<Phrase>) -> Result<Ve
     Ok(result)
 }
 
-/// Changes a phrase's text. Its old translations and error are removed, since they no
-/// longer match; the caller translates it again. Returns the updated phrase, or None
-/// if it does not exist.
-pub async fn update_phrase(pool: &SqlitePool, id: i64, text: &str) -> Result<Option<Phrase>, String> {
+/// Changes a phrase's text and context. Its old translations and error are removed, since
+/// they no longer match; the caller translates it again. Returns the updated phrase, or
+/// None if it does not exist.
+pub async fn update_phrase(pool: &SqlitePool, id: i64, text: &str, context: Option<&str>) -> Result<Option<Phrase>, String> {
     let text = text.trim();
     if text.is_empty() {
         return Err("The phrase cannot be empty".into());
     }
+    let context = normalize_context(context)?;
     let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
-    let result = sqlx::query("UPDATE phrases SET phrase = ?, translation_error = NULL WHERE id = ?")
+    let result = sqlx::query("UPDATE phrases SET phrase = ?, context = ?, translation_error = NULL WHERE id = ?")
         .bind(text)
+        .bind(context)
         .bind(id)
         .execute(&mut *tx)
         .await
@@ -378,7 +406,7 @@ pub async fn delete_phrase(pool: &SqlitePool, id: i64) -> Result<bool, sqlx::Err
 }
 
 pub async fn get_phrase(pool: &SqlitePool, id: i64) -> Result<Option<Phrase>, sqlx::Error> {
-    sqlx::query_as::<_, Phrase>("SELECT id, session_id, phrase, created_at, translation_error FROM phrases WHERE id = ?")
+    sqlx::query_as::<_, Phrase>(&format!("SELECT {} FROM phrases WHERE id = ?", PHRASE_COLUMNS))
         .bind(id)
         .fetch_optional(pool)
         .await
@@ -501,7 +529,7 @@ mod tests {
     async fn phrases_come_back_with_their_translations() {
         let pool = test_pool().await;
         let session = create_session(&pool, "S", None, None, None).await.unwrap();
-        let phrase = save_phrase(&pool, session, "buenos días").await.unwrap();
+        let phrase = save_phrase(&pool, session, "buenos días", None).await.unwrap();
         save_translation(&pool, phrase, "EN-US", "good morning").await.unwrap();
 
         let phrases = get_phrases_with_translations(&pool, session).await.unwrap();
@@ -517,7 +545,7 @@ mod tests {
         let pool = test_pool().await;
         let a = create_session(&pool, "A", None, None, None).await.unwrap();
         let b = create_session(&pool, "B", None, None, None).await.unwrap();
-        save_phrase(&pool, a, "uno").await.unwrap();
+        save_phrase(&pool, a, "uno", None).await.unwrap();
         assert_eq!(get_phrases_with_translations(&pool, a).await.unwrap().len(), 1);
         assert!(get_phrases_with_translations(&pool, b).await.unwrap().is_empty());
     }
@@ -530,7 +558,7 @@ mod tests {
         sqlx::query("UPDATE sessions SET updated_at = '2000-01-01 00:00:00'")
             .execute(&pool).await.unwrap();
 
-        save_phrase(&pool, old, "hola").await.unwrap();
+        save_phrase(&pool, old, "hola", None).await.unwrap();
 
         let sessions = get_sessions(&pool).await.unwrap();
         assert_eq!(sessions[0].id, old, "the session with the newest phrase comes first");
@@ -544,7 +572,7 @@ mod tests {
         let pool = test_pool().await;
         let a = create_session(&pool, "A", None, None, None).await.unwrap();
         let b = create_session(&pool, "B", None, None, None).await.unwrap();
-        save_phrase(&pool, b, "más reciente").await.unwrap();
+        save_phrase(&pool, b, "más reciente", None).await.unwrap();
 
         set_last_session(&pool, a).await.unwrap();
         assert_eq!(get_last_session(&pool).await.unwrap().unwrap().id, a);
@@ -556,7 +584,7 @@ mod tests {
         let a = create_session(&pool, "A", None, None, None).await.unwrap();
         let b = create_session(&pool, "B", None, None, None).await.unwrap();
         sqlx::query("UPDATE sessions SET updated_at = '2000-01-01 00:00:00'").execute(&pool).await.unwrap();
-        save_phrase(&pool, a, "hola").await.unwrap();
+        save_phrase(&pool, a, "hola", None).await.unwrap();
 
         // Nothing recorded yet.
         assert_eq!(get_last_session(&pool).await.unwrap().unwrap().id, a);
@@ -582,7 +610,7 @@ mod tests {
     async fn translation_error_is_saved_and_cleared() {
         let pool = test_pool().await;
         let session = create_session(&pool, "S", None, None, None).await.unwrap();
-        let id = save_phrase(&pool, session, "hola").await.unwrap();
+        let id = save_phrase(&pool, session, "hola", None).await.unwrap();
         assert_eq!(get_phrase(&pool, id).await.unwrap().unwrap().translation_error, None);
 
         set_translation_error(&pool, id, Some("No API key")).await.unwrap();
@@ -597,10 +625,10 @@ mod tests {
     async fn only_unfinished_phrases_are_marked_interrupted() {
         let pool = test_pool().await;
         let session = create_session(&pool, "S", None, None, None).await.unwrap();
-        let pending = save_phrase(&pool, session, "pendiente").await.unwrap();
-        let translated = save_phrase(&pool, session, "traducida").await.unwrap();
+        let pending = save_phrase(&pool, session, "pendiente", None).await.unwrap();
+        let translated = save_phrase(&pool, session, "traducida", None).await.unwrap();
         save_translation(&pool, translated, "EN-US", "translated").await.unwrap();
-        let failed = save_phrase(&pool, session, "fallida").await.unwrap();
+        let failed = save_phrase(&pool, session, "fallida", None).await.unwrap();
         set_translation_error(&pool, failed, Some("No API key")).await.unwrap();
 
         assert_eq!(mark_interrupted_translations(&pool).await.unwrap(), 1);
@@ -615,6 +643,45 @@ mod tests {
     async fn get_phrase_returns_none_for_missing_id() {
         let pool = test_pool().await;
         assert!(get_phrase(&pool, 9999).await.unwrap().is_none());
+    }
+
+    #[test]
+    fn normalize_context_trims_and_caps_length() {
+        assert_eq!(normalize_context(None).unwrap(), None);
+        assert_eq!(normalize_context(Some("   ")).unwrap(), None);
+        assert_eq!(normalize_context(Some("  a sentence.  ")).unwrap(), Some("a sentence.".into()));
+        // The limit counts characters, not bytes: accented text is not penalized.
+        let at_limit = "é".repeat(MAX_CONTEXT_CHARS);
+        assert_eq!(normalize_context(Some(&at_limit)).unwrap(), Some(at_limit.clone()));
+        let too_long = "é".repeat(MAX_CONTEXT_CHARS + 1);
+        assert!(normalize_context(Some(&too_long)).unwrap_err().contains("too long"));
+    }
+
+    #[tokio::test]
+    async fn phrase_context_is_saved_edited_and_cleared() {
+        let pool = test_pool().await;
+        let s = create_session(&pool, "S", None, None, None).await.unwrap();
+        let id = save_phrase(&pool, s, "plunges", Some("  The tower plunges into the earth.  ")).await.unwrap();
+        assert_eq!(get_phrase(&pool, id).await.unwrap().unwrap().context.as_deref(), Some("The tower plunges into the earth."));
+
+        let updated = update_phrase(&pool, id, "plunges into", Some("It plunges into the dark.")).await.unwrap().unwrap();
+        assert_eq!(updated.context.as_deref(), Some("It plunges into the dark."));
+
+        let cleared = update_phrase(&pool, id, "plunges into", Some("")).await.unwrap().unwrap();
+        assert_eq!(cleared.context, None);
+    }
+
+    #[tokio::test]
+    async fn too_long_context_is_rejected_and_nothing_is_saved() {
+        let pool = test_pool().await;
+        let s = create_session(&pool, "S", None, None, None).await.unwrap();
+        let long = "x".repeat(MAX_CONTEXT_CHARS + 1);
+        assert!(save_phrase(&pool, s, "phrase", Some(&long)).await.is_err());
+        assert!(get_phrases_with_translations(&pool, s).await.unwrap().is_empty());
+
+        let id = save_phrase(&pool, s, "phrase", Some("short")).await.unwrap();
+        assert!(update_phrase(&pool, id, "phrase", Some(&long)).await.is_err());
+        assert_eq!(get_phrase(&pool, id).await.unwrap().unwrap().context.as_deref(), Some("short"));
     }
 
     fn langs(source: &str, target: &str) -> SessionLanguages {
@@ -645,7 +712,7 @@ mod tests {
         let pool = test_pool().await;
         let old = create_session(&pool, "Old", None, None, None).await.unwrap();
         set_session_languages(&pool, old, "IT", "ES").await.unwrap();
-        save_phrase(&pool, old, "ciao").await.unwrap(); // most recently active
+        save_phrase(&pool, old, "ciao", None).await.unwrap(); // most recently active
 
         let new = create_session(&pool, "New", None, None, None).await.unwrap();
         assert_eq!(get_session_languages(&pool, new).await.unwrap(), langs("IT", "ES"));
@@ -681,11 +748,11 @@ mod tests {
     async fn update_phrase_changes_text_and_drops_old_translation_and_error() {
         let pool = test_pool().await;
         let s = create_session(&pool, "S", None, None, None).await.unwrap();
-        let id = save_phrase(&pool, s, "helo world").await.unwrap();
+        let id = save_phrase(&pool, s, "helo world", None).await.unwrap();
         save_translation(&pool, id, "ES", "hola mundo").await.unwrap();
         set_translation_error(&pool, id, Some("old error")).await.unwrap();
 
-        let updated = update_phrase(&pool, id, "  hello world  ").await.unwrap().unwrap();
+        let updated = update_phrase(&pool, id, "  hello world  ", None).await.unwrap().unwrap();
         assert_eq!(updated.phrase, "hello world");
         assert_eq!(updated.translation_error, None);
         assert_eq!(translation_count(&pool).await, 0);
@@ -695,11 +762,11 @@ mod tests {
     async fn update_phrase_rejects_empty_text_and_reports_missing_phrase() {
         let pool = test_pool().await;
         let s = create_session(&pool, "S", None, None, None).await.unwrap();
-        let id = save_phrase(&pool, s, "texto").await.unwrap();
+        let id = save_phrase(&pool, s, "texto", None).await.unwrap();
 
-        assert!(update_phrase(&pool, id, "   ").await.is_err());
+        assert!(update_phrase(&pool, id, "   ", None).await.is_err());
         assert_eq!(get_phrase(&pool, id).await.unwrap().unwrap().phrase, "texto");
-        assert!(update_phrase(&pool, 9999, "x").await.unwrap().is_none());
+        assert!(update_phrase(&pool, 9999, "x", None).await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -707,8 +774,8 @@ mod tests {
         let pool = test_pool().await;
         let a = create_session(&pool, "A", None, None, None).await.unwrap();
         let b = create_session(&pool, "B", None, None, None).await.unwrap();
-        let pa = save_phrase(&pool, a, "en A").await.unwrap();
-        let pb = save_phrase(&pool, b, "en B").await.unwrap();
+        let pa = save_phrase(&pool, a, "en A", None).await.unwrap();
+        let pb = save_phrase(&pool, b, "en B", None).await.unwrap();
         save_translation(&pool, pa, "ES", "traducción A").await.unwrap();
         save_translation(&pool, pb, "ES", "traducción B").await.unwrap();
 
@@ -738,8 +805,8 @@ mod tests {
         let pool = test_pool().await;
         let keep = create_session(&pool, "Keep", None, None, None).await.unwrap();
         let gone = create_session(&pool, "Gone", None, None, None).await.unwrap();
-        let p_keep = save_phrase(&pool, keep, "stays").await.unwrap();
-        let p_gone = save_phrase(&pool, gone, "goes").await.unwrap();
+        let p_keep = save_phrase(&pool, keep, "stays", None).await.unwrap();
+        let p_gone = save_phrase(&pool, gone, "goes", None).await.unwrap();
         save_translation(&pool, p_keep, "ES", "se queda").await.unwrap();
         save_translation(&pool, p_gone, "ES", "se va").await.unwrap();
         save_study_guide(&pool, gone, "{}", "claude").await.unwrap();
@@ -772,7 +839,7 @@ mod tests {
         finish_session(&pool, id).await.unwrap();
         assert!(get_session(&pool, id).await.unwrap().unwrap().finished_at.is_some());
 
-        save_phrase(&pool, id, "otra frase").await.unwrap();
+        save_phrase(&pool, id, "otra frase", None).await.unwrap();
         assert!(get_session(&pool, id).await.unwrap().unwrap().finished_at.is_none());
     }
 
@@ -780,9 +847,9 @@ mod tests {
     async fn review_phrases_follow_capture_order_then_manual_order() {
         let pool = test_pool().await;
         let s = create_session(&pool, "S", None, None, None).await.unwrap();
-        let a = save_phrase(&pool, s, "uno").await.unwrap();
-        let b = save_phrase(&pool, s, "dos").await.unwrap();
-        let c = save_phrase(&pool, s, "tres").await.unwrap();
+        let a = save_phrase(&pool, s, "uno", None).await.unwrap();
+        let b = save_phrase(&pool, s, "dos", None).await.unwrap();
+        let c = save_phrase(&pool, s, "tres", None).await.unwrap();
         let ids = |v: Vec<PhraseWithTranslations>| v.into_iter().map(|p| p.phrase.id).collect::<Vec<_>>();
 
         assert_eq!(ids(get_review_phrases(&pool, s).await.unwrap()), vec![a, b, c]);
@@ -791,7 +858,7 @@ mod tests {
         assert_eq!(ids(get_review_phrases(&pool, s).await.unwrap()), vec![c, a, b]);
 
         // A phrase captured after reordering goes at the end.
-        let d = save_phrase(&pool, s, "cuatro").await.unwrap();
+        let d = save_phrase(&pool, s, "cuatro", None).await.unwrap();
         assert_eq!(ids(get_review_phrases(&pool, s).await.unwrap()), vec![c, a, b, d]);
     }
 
@@ -800,9 +867,9 @@ mod tests {
         let pool = test_pool().await;
         let s = create_session(&pool, "S", None, None, None).await.unwrap();
         let other = create_session(&pool, "O", None, None, None).await.unwrap();
-        let a = save_phrase(&pool, s, "uno").await.unwrap();
-        let b = save_phrase(&pool, s, "dos").await.unwrap();
-        let foreign = save_phrase(&pool, other, "ajena").await.unwrap();
+        let a = save_phrase(&pool, s, "uno", None).await.unwrap();
+        let b = save_phrase(&pool, s, "dos", None).await.unwrap();
+        let foreign = save_phrase(&pool, other, "ajena", None).await.unwrap();
 
         assert!(reorder_phrases(&pool, s, &[a]).await.is_err());
         assert!(reorder_phrases(&pool, s, &[a, b, b]).await.is_err());
@@ -829,7 +896,7 @@ mod tests {
     async fn phrase_without_translation_has_empty_list() {
         let pool = test_pool().await;
         let session = create_session(&pool, "S", None, None, None).await.unwrap();
-        save_phrase(&pool, session, "hola").await.unwrap();
+        save_phrase(&pool, session, "hola", None).await.unwrap();
         let phrases = get_phrases_with_translations(&pool, session).await.unwrap();
         assert!(phrases[0].translations.is_empty());
     }

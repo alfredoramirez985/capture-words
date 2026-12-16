@@ -30,7 +30,7 @@ Plan para las mejoras pendientes de [[Visión del producto]]. Cada fase es una r
 | 5 | `feature/review-mode` | Modo de repaso con repetición espaciada | L | 🟡 Parcial (PR #14) |
 | 6 | `feature/export` | Exportar a CSV y Anki | S | ⏳ |
 
-Fuera del plan original también se hicieron: botón "Continue With the Last Session" (PR #11), manejo de errores de traducción con Retry (PR #12), selector de proveedor en la captura (PR #13), el repaso de sesión con guía de estudio (PR #14) y los idiomas recordados por sesión (`feature/session-languages`).
+Fuera del plan original también se hicieron: botón "Continue With the Last Session" (PR #11), manejo de errores de traducción con Retry (PR #12), selector de proveedor en la captura (PR #13), el repaso de sesión con guía de estudio (PR #14) los idiomas recordados por sesión (PR #18) y el contexto de la frase (`feature/phrase-context`).
 
 S = un día o menos, M = 2–3 días, L = una semana aprox.
 
@@ -66,8 +66,8 @@ Arreglar antes de construir encima. Encontrados al revisar `develop`.
 
 Prioridades acordadas después de la fase 1, para que la app pase de registro de lectura a herramienta de estudio:
 
-1. [x] **Recordar los idiomas de cada sesión** (`feature/session-languages`). Cada sesión guarda su "From" y "To"; una sesión nueva empieza con los idiomas de la más reciente.
-2. [ ] **Contexto de la frase:** campo opcional con la oración o el párrafo, y traducir usando ese contexto.
+1. [x] **Recordar los idiomas de cada sesión** (PR #18). Cada sesión guarda su "From" y "To"; una sesión nueva empieza con los idiomas de la más reciente.
+2. [x] **Contexto de la frase** (`feature/phrase-context`). Campo opcional de hasta 500 caracteres (una o dos oraciones), guardado solo en local; la IA lo usa para elegir el sentido y traduce solo la frase. El límite y la nota de derechos de autor del README dejan claro que es para citas breves de estudio personal.
 3. [ ] **Repetición espaciada** (fase 5).
 4. [ ] **Exportar a Anki** (fase 6), que además sirve de respaldo.
 
