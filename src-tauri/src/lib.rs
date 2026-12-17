@@ -1,6 +1,7 @@
 mod db;
 mod repository;
 mod secrets;
+mod spaced;
 mod study_guide;
 
 use sqlx::SqlitePool;
@@ -366,6 +367,33 @@ async fn reorder_phrases(session_id: i64, ordered_ids: Vec<i64>, pool: tauri::St
     })
 }
 
+/// Phrases due for spaced review today, in every session (session_id None) or in one.
+#[tauri::command]
+async fn get_due_reviews(session_id: Option<i64>, limit: Option<i64>, pool: tauri::State<'_, SqlitePool>) -> Result<Vec<repository::DueReview>, String> {
+    repository::get_due_reviews(&pool, session_id, limit).await.map_err(|e| {
+        error!("Error getting due reviews: {}", e);
+        e.to_string()
+    })
+}
+
+#[tauri::command]
+async fn count_due_reviews(session_id: Option<i64>, pool: tauri::State<'_, SqlitePool>) -> Result<i64, String> {
+    repository::count_due_reviews(&pool, session_id).await.map_err(|e| {
+        error!("Error counting due reviews: {}", e);
+        e.to_string()
+    })
+}
+
+/// Records a spaced review: grade 0 Again, 1 Hard, 2 Good, 3 Easy.
+#[tauri::command]
+async fn grade_review(phrase_id: i64, grade: u8, pool: tauri::State<'_, SqlitePool>) -> Result<repository::GradeOutcome, String> {
+    let grade = spaced::Grade::from_number(grade)?;
+    repository::grade_review(&pool, phrase_id, grade).await.map_err(|e| {
+        error!("Error grading review of phrase {}: {}", phrase_id, e);
+        e
+    })
+}
+
 #[derive(serde::Serialize)]
 struct StudyGuideResponse {
     guide: study_guide::StudyGuide,
@@ -502,7 +530,7 @@ pub fn run() {
 
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![create_session, get_sessions, save_phrase, get_phrases, toggle_favorite, get_user_guid, get_settings, save_settings, get_secret_storage, get_last_session, set_last_session, retry_translation, open_logs_folder, finish_session, get_review_phrases, reorder_phrases, get_study_guide, generate_study_guide, update_phrase, delete_phrase, update_session, delete_session, get_session_languages, set_session_languages])
+        .invoke_handler(tauri::generate_handler![create_session, get_sessions, save_phrase, get_phrases, toggle_favorite, get_user_guid, get_settings, save_settings, get_secret_storage, get_last_session, set_last_session, retry_translation, open_logs_folder, finish_session, get_review_phrases, reorder_phrases, get_study_guide, generate_study_guide, update_phrase, delete_phrase, update_session, delete_session, get_session_languages, set_session_languages, get_due_reviews, count_due_reviews, grade_review])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

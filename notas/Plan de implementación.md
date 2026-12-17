@@ -27,10 +27,10 @@ Plan para las mejoras pendientes de [[Visión del producto]]. Cada fase es una r
 | 2 | `feature/session-pages` | Usar los campos de páginas | S | ⏳ |
 | 3 | `feature/search` | Buscar en frases guardadas | M | ⏳ |
 | 4 | `feature/ai-context` | Ejemplos, registro y explicación de la IA | M | ⏳ |
-| 5 | `feature/review-mode` | Modo de repaso con repetición espaciada | L | 🟡 Parcial (PR #14) |
+| 5 | `feature/review-mode` | Modo de repaso con repetición espaciada | L | ✅ (PR #14 y `feature/spaced-repetition`) |
 | 6 | `feature/export` | Exportar a CSV y Anki | S | ⏳ |
 
-Fuera del plan original también se hicieron: botón "Continue With the Last Session" (PR #11), manejo de errores de traducción con Retry (PR #12), selector de proveedor en la captura (PR #13), el repaso de sesión con guía de estudio (PR #14) los idiomas recordados por sesión (PR #18) y el contexto de la frase (`feature/phrase-context`).
+Fuera del plan original también se hicieron: botón "Continue With the Last Session" (PR #11), manejo de errores de traducción con Retry (PR #12), selector de proveedor en la captura (PR #13), el repaso de sesión con guía de estudio (PR #14) los idiomas recordados por sesión (PR #18) y el contexto de la frase (PR #19).
 
 S = un día o menos, M = 2–3 días, L = una semana aprox.
 
@@ -67,8 +67,8 @@ Arreglar antes de construir encima. Encontrados al revisar `develop`.
 Prioridades acordadas después de la fase 1, para que la app pase de registro de lectura a herramienta de estudio:
 
 1. [x] **Recordar los idiomas de cada sesión** (PR #18). Cada sesión guarda su "From" y "To"; una sesión nueva empieza con los idiomas de la más reciente.
-2. [x] **Contexto de la frase** (`feature/phrase-context`). Campo opcional de hasta 500 caracteres (una o dos oraciones), guardado solo en local; la IA lo usa para elegir el sentido y traduce solo la frase. El límite y la nota de derechos de autor del README dejan claro que es para citas breves de estudio personal.
-3. [ ] **Repetición espaciada** (fase 5).
+2. [x] **Contexto de la frase** (PR #19). Campo opcional de hasta 500 caracteres (una o dos oraciones), guardado solo en local; la IA lo usa para elegir el sentido y traduce solo la frase. El límite y la nota de derechos de autor del README dejan claro que es para citas breves de estudio personal.
+3. [x] **Repetición espaciada** (fase 5, `feature/spaced-repetition`).
 4. [ ] **Exportar a Anki** (fase 6), que además sirve de respaldo.
 
 ## Fase 2 — Páginas del libro
@@ -101,22 +101,29 @@ Prioridades acordadas después de la fase 1, para que la app pase de registro de
 - [ ] **Costo:** con Claude Haiku 5.5 sigue siendo una fracción de centavo por frase. Medir los tokens reales con `usage` de la respuesta.
 - [ ] **Pruebas:** análisis del JSON correcto, del JSON incompleto y de la respuesta sin detalles.
 
-## Fase 5 — Modo de repaso
+## Fase 5 — Modo de repaso ✅
 
 Lo que más distingue la app de Google Translate.
 
 > [!note] Avance (PR #14)
 > Ya existe `/review`: repaso **por sesión** con pestañas Reading (orden de lectura arrastrable), Cards (tarjetas simples, en orden o mezcladas) y Study guide (formas de usar cada frase y temas de estudio, generados por la IA). Falta la repetición espaciada. Al hacerla, integrarla en esa misma pantalla (por ejemplo una pestaña "Spaced review") y agregar una vista global para "lo que toca hoy" de todas las sesiones, en vez de crear otra ruta `/review`.
 
-- [ ] **Algoritmo:** repetición espaciada **SM-2** (el de Anki clásico). Es simple, conocido y fácil de probar. Más adelante se puede cambiar a FSRS.
-- [ ] **Base de datos:** tabla `reviews` (`phrase_id` único, `due_at`, `interval_days`, `ease`, `repetitions`, `last_reviewed_at`), creada al guardar cada frase.
-- [ ] **Rust:**
+- [x] **Algoritmo:** repetición espaciada **SM-2** (el de Anki clásico). Es simple, conocido y fácil de probar. Más adelante se puede cambiar a FSRS.
+- [x] **Base de datos:** tabla `reviews` (`phrase_id` único, `due_at`, `interval_days`, `ease`, `repetitions`, `last_reviewed_at`), creada al guardar cada frase.
+- [x] **Rust:**
   - `get_due_reviews(session_id?, limit)` y `grade_review(phrase_id, grade)` con notas 0–3 (Otra vez, Difícil, Bien, Fácil).
   - SM-2 como **función pura** (`next_review(state, grade, now) -> state`), probada a fondo sin base de datos.
-- [ ] **UI:** tarjetas en `/review` (ya hay tarjetas simples; agregar calificación): muestra la frase, "Mostrar respuesta" revela la traducción (y los detalles de la fase 4), y cuatro botones para calificar. Atajos de teclado 1–4 y espacio.
-- [ ] **Inicio:** "Tienes N frases para repasar hoy".
+- [x] **UI:** tarjetas en `/review` (ya hay tarjetas simples; agregar calificación): muestra la frase, "Mostrar respuesta" revela la traducción (y los detalles de la fase 4), y cuatro botones para calificar. Atajos de teclado 1–4 y espacio.
+- [x] **Inicio:** "Tienes N frases para repasar hoy".
 - [ ] **Opcional:** repasar en sentido inverso (de la traducción a la frase).
-- [ ] **Pruebas:** SM-2 (intervalos crecientes, reinicio con "Otra vez", límite de `ease`), y frases pendientes por fecha y sesión.
+
+> [!success] Hecha en `feature/spaced-repetition`
+> - SM-2 en `spaced.rs` como función pura: Otra vez reinicia y deja la frase para hoy; luego 1, 6 y después intervalo × facilidad (Difícil +20 %, Fácil +30 % sobre Bien). Facilidad inicial 2.5, mínima 1.3, intervalo máximo 10 años.
+> - Cambio respecto al plan: la fila de `reviews` no se crea al guardar la frase sino al calificarla por primera vez. Una frase sin fila es nueva y está pendiente en cuanto tiene traducción, así las frases que ya existían entran solas al repaso. Editar una frase borra su fila (vuelve a ser nueva).
+> - Las fechas son días locales (`due_on`, `YYYY-MM-DD`), no horas: lo que vence hoy sale en cualquier momento del día.
+> - UI: pestaña "Spaced review" en `/review` para una sesión, y "Review now" en el inicio abre `/review?scope=all` con lo pendiente de todas las sesiones. Cada botón muestra cuándo volverá la frase. Espacio o Enter muestra la respuesta; 1–4 califica. Lo calificado "Again" vuelve al final de la fila.
+> - Pendiente: límite diario de frases nuevas (como Anki) si llegan a ser demasiadas, y el repaso inverso.
+- [x] **Pruebas:** SM-2 (intervalos crecientes, reinicio con "Otra vez", límite de `ease`), y frases pendientes por fecha y sesión.
 
 ## Fase 6 — Exportar
 

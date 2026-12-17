@@ -11,6 +11,7 @@ A desktop app for capturing and translating phrases while you read or study in a
 - **AI translation.** Translate with Claude (Claude Haiku 5.5) or Gemini (Gemini 2.5 Flash), using your own API key.
 - **Context for better translations.** Optionally add the sentence a phrase comes from (up to 500 characters), and the AI uses it to pick the right meaning. The context is shown with the phrase when you review.
 - **Review after reading.** Finish a session to re-read your phrases in an order you can rearrange, practice them as flip cards, and generate an AI study guide with ways to use each phrase and topics to study.
+- **Spaced repetition.** Phrases come back on the day you are about to forget them (SM-2, the classic Anki scheduler). Grade each card Again, Hard, Good or Easy, from the session's "Spaced review" tab or from "Review now" on the home screen, which gathers what is due in every session.
 - **Favorites.** Star the sessions you come back to so they stay at the top.
 - **Your data stays local.** Phrases and translations are stored in a SQLite database on your machine.
 - **API keys in the system keyring.** Keys are kept in GNOME Keyring / KWallet, macOS Keychain or Windows Credential Manager. If no keyring is available they fall back to the local database, and Settings tells you so.
@@ -61,6 +62,7 @@ SvelteKit UI  ──invoke──▶  Rust commands (Tauri)  ──▶  SQLite (s
   - `lib.rs`: Tauri commands and the translation providers.
   - `repository.rs`: database queries.
   - `secrets.rs`: settings and API key storage.
+  - `spaced.rs`: the spaced repetition scheduler (SM-2), as pure functions.
 - **Database:** migrations in `src-tauri/migrations/` run automatically at startup.
 - **Translation:** runs in the background after a phrase is saved. The UI is notified through a `translations-ready` event, whether the translation succeeds or fails.
 

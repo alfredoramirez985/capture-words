@@ -1,5 +1,6 @@
 use sqlx::{SqlitePool, FromRow};
 use serde::{Serialize, Deserialize};
+use crate::spaced::{self, Grade, ReviewState};
 
 #[derive(Serialize, Deserialize, Debug, FromRow)]
 pub struct Session {
@@ -387,6 +388,12 @@ pub async fn update_phrase(pool: &SqlitePool, id: i64, text: &str, context: Opti
         .execute(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
+    // An edited phrase is a different card: its spaced review starts over.
+    sqlx::query("DELETE FROM reviews WHERE phrase_id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
     sqlx::query("UPDATE sessions SET updated_at = CURRENT_TIMESTAMP WHERE id = (SELECT session_id FROM phrases WHERE id = ?)")
         .bind(id)
         .execute(&mut *tx)
@@ -450,6 +457,150 @@ pub async fn save_translation(pool: &SqlitePool, phrase_id: i64, language_code: 
     .await?;
 
     Ok(result.last_insert_rowid())
+}
+
+/// A phrase due for spaced review, with what each grade would schedule.
+#[derive(Serialize, Debug, Clone)]
+pub struct DueReview {
+    #[serde(flatten)]
+    pub phrase: PhraseWithTranslations,
+    pub session_name: String,
+    /// Never reviewed before.
+    pub is_new: bool,
+    /// Days until the next review for Again, Hard, Good and Easy.
+    pub next_intervals: [i64; 4],
+}
+
+#[derive(FromRow)]
+struct DueRow {
+    id: i64,
+    session_id: i64,
+    phrase: String,
+    created_at: String,
+    translation_error: Option<String>,
+    context: Option<String>,
+    session_name: String,
+    interval_days: Option<i64>,
+    ease: Option<f64>,
+    repetitions: Option<i64>,
+    lapses: Option<i64>,
+}
+
+/// Phrases due today: translated (there is an answer to check) and either never reviewed
+/// or scheduled for today or earlier. Optionally limited to one session (`?2`). `?1` is
+/// today's local date. Uses aliases p (phrases) and r (reviews).
+const DUE_CONDITION: &str = "EXISTS (SELECT 1 FROM translations t WHERE t.phrase_id = p.id) \
+     AND (r.phrase_id IS NULL OR r.due_on <= ?1) \
+     AND (?2 IS NULL OR p.session_id = ?2)";
+
+async fn today(pool: &SqlitePool) -> Result<String, sqlx::Error> {
+    sqlx::query_as::<_, (String,)>("SELECT date('now', 'localtime')").fetch_one(pool).await.map(|(d,)| d)
+}
+
+/// The phrases to review now: overdue ones first, then new ones in reading order.
+/// `limit` None returns them all.
+pub async fn get_due_reviews(pool: &SqlitePool, session_id: Option<i64>, limit: Option<i64>) -> Result<Vec<DueReview>, sqlx::Error> {
+    let rows = sqlx::query_as::<_, DueRow>(&format!(
+        "SELECT p.id, p.session_id, p.phrase, p.created_at, p.translation_error, p.context, s.name AS session_name, \
+                r.interval_days, r.ease, r.repetitions, r.lapses \
+         FROM phrases p JOIN sessions s ON s.id = p.session_id LEFT JOIN reviews r ON r.phrase_id = p.id \
+         WHERE {} \
+         ORDER BY r.phrase_id IS NULL, r.due_on, p.session_id, p.position IS NULL, p.position, p.id \
+         LIMIT ?3",
+        DUE_CONDITION
+    ))
+    .bind(today(pool).await?)
+    .bind(session_id)
+    .bind(limit.unwrap_or(-1))
+    .fetch_all(pool)
+    .await?;
+
+    let mut due = Vec::with_capacity(rows.len());
+    for row in rows {
+        let state = match (row.interval_days, row.ease, row.repetitions, row.lapses) {
+            (Some(interval_days), Some(ease), Some(repetitions), Some(lapses)) => Some(ReviewState { interval_days, ease, repetitions, lapses }),
+            _ => None,
+        };
+        let phrase = Phrase {
+            id: row.id,
+            session_id: row.session_id,
+            phrase: row.phrase,
+            created_at: row.created_at,
+            translation_error: row.translation_error,
+            context: row.context,
+        };
+        let phrase = with_translations(pool, vec![phrase]).await?.remove(0);
+        due.push(DueReview {
+            phrase,
+            session_name: row.session_name,
+            is_new: state.is_none(),
+            next_intervals: spaced::preview(state.unwrap_or_else(ReviewState::new_card)),
+        });
+    }
+    Ok(due)
+}
+
+/// How many phrases are due today, in every session or in one.
+pub async fn count_due_reviews(pool: &SqlitePool, session_id: Option<i64>) -> Result<i64, sqlx::Error> {
+    sqlx::query_as::<_, (i64,)>(&format!(
+        "SELECT COUNT(*) FROM phrases p LEFT JOIN reviews r ON r.phrase_id = p.id WHERE {}",
+        DUE_CONDITION
+    ))
+    .bind(today(pool).await?)
+    .bind(session_id)
+    .fetch_one(pool)
+    .await
+    .map(|(n,)| n)
+}
+
+#[derive(Serialize, Debug, Clone, PartialEq)]
+pub struct GradeOutcome {
+    pub interval_days: i64,
+    /// Local date from which the phrase is due again.
+    pub due_on: String,
+}
+
+/// Records a review of a phrase and schedules the next one. Errors if the phrase does not exist.
+pub async fn grade_review(pool: &SqlitePool, phrase_id: i64, grade: Grade) -> Result<GradeOutcome, String> {
+    let db = |e: sqlx::Error| e.to_string();
+    let mut tx = pool.begin().await.map_err(db)?;
+    let exists: Option<(i64,)> = sqlx::query_as("SELECT id FROM phrases WHERE id = ?")
+        .bind(phrase_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
+    if exists.is_none() {
+        return Err(format!("Phrase {} not found", phrase_id));
+    }
+    let state = sqlx::query_as::<_, (i64, f64, i64, i64)>(
+        "SELECT interval_days, ease, repetitions, lapses FROM reviews WHERE phrase_id = ?"
+    )
+    .bind(phrase_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db)?
+    .map(|(interval_days, ease, repetitions, lapses)| ReviewState { interval_days, ease, repetitions, lapses })
+    .unwrap_or_else(ReviewState::new_card);
+
+    let next = spaced::next_review(state, grade);
+    let (due_on,): (String,) = sqlx::query_as(
+        "INSERT INTO reviews (phrase_id, due_on, interval_days, ease, repetitions, lapses) \
+         VALUES (?1, date('now', 'localtime', printf('+%d days', ?2)), ?2, ?3, ?4, ?5) \
+         ON CONFLICT(phrase_id) DO UPDATE SET due_on = excluded.due_on, interval_days = excluded.interval_days, \
+             ease = excluded.ease, repetitions = excluded.repetitions, lapses = excluded.lapses, \
+             last_reviewed_at = CURRENT_TIMESTAMP \
+         RETURNING due_on"
+    )
+    .bind(phrase_id)
+    .bind(next.interval_days)
+    .bind(next.ease)
+    .bind(next.repetitions)
+    .bind(next.lapses)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(db)?;
+    tx.commit().await.map_err(db)?;
+    Ok(GradeOutcome { interval_days: next.interval_days, due_on })
 }
 
 pub async fn get_settings(pool: &SqlitePool) -> Result<Vec<(String, String)>, sqlx::Error> {
@@ -899,6 +1050,142 @@ mod tests {
         save_phrase(&pool, session, "hola", None).await.unwrap();
         let phrases = get_phrases_with_translations(&pool, session).await.unwrap();
         assert!(phrases[0].translations.is_empty());
+    }
+
+    /// A phrase with a translation, so it can be reviewed.
+    async fn translated(pool: &SqlitePool, session: i64, text: &str) -> i64 {
+        let id = save_phrase(pool, session, text, None).await.unwrap();
+        save_translation(pool, id, "ES", &format!("{} (es)", text)).await.unwrap();
+        id
+    }
+
+    async fn due_ids(pool: &SqlitePool, session: Option<i64>) -> Vec<i64> {
+        get_due_reviews(pool, session, None).await.unwrap().into_iter().map(|d| d.phrase.phrase.id).collect()
+    }
+
+    async fn local_date(pool: &SqlitePool, days: i64) -> String {
+        sqlx::query_as::<_, (String,)>("SELECT date('now', 'localtime', printf('+%d days', ?))")
+            .bind(days).fetch_one(pool).await.unwrap().0
+    }
+
+    #[tokio::test]
+    async fn new_translated_phrases_are_due_and_untranslated_ones_are_not() {
+        let pool = test_pool().await;
+        let s = create_session(&pool, "Book", None, None, None).await.unwrap();
+        let a = translated(&pool, s, "plunges").await;
+        save_phrase(&pool, s, "still translating", None).await.unwrap();
+
+        let due = get_due_reviews(&pool, None, None).await.unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].phrase.phrase.id, a);
+        assert!(due[0].is_new);
+        assert_eq!(due[0].session_name, "Book");
+        assert_eq!(due[0].phrase.translations[0].translated_text, "plunges (es)");
+        assert_eq!(due[0].next_intervals, [0, 1, 1, 4]);
+        assert_eq!(count_due_reviews(&pool, None).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn due_reviews_can_be_limited_to_a_session_and_a_number() {
+        let pool = test_pool().await;
+        let a = create_session(&pool, "A", None, None, None).await.unwrap();
+        let b = create_session(&pool, "B", None, None, None).await.unwrap();
+        let a1 = translated(&pool, a, "a1").await;
+        let a2 = translated(&pool, a, "a2").await;
+        let b1 = translated(&pool, b, "b1").await;
+
+        assert_eq!(due_ids(&pool, Some(a)).await, vec![a1, a2]);
+        assert_eq!(due_ids(&pool, Some(b)).await, vec![b1]);
+        assert_eq!(count_due_reviews(&pool, Some(a)).await.unwrap(), 2);
+        assert_eq!(count_due_reviews(&pool, None).await.unwrap(), 3);
+        assert_eq!(get_due_reviews(&pool, None, Some(2)).await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn new_phrases_follow_the_reading_order() {
+        let pool = test_pool().await;
+        let s = create_session(&pool, "S", None, None, None).await.unwrap();
+        let a = translated(&pool, s, "uno").await;
+        let b = translated(&pool, s, "dos").await;
+        reorder_phrases(&pool, s, &[b, a]).await.unwrap();
+        assert_eq!(due_ids(&pool, Some(s)).await, vec![b, a]);
+    }
+
+    #[tokio::test]
+    async fn grading_good_schedules_tomorrow_and_hides_it_today() {
+        let pool = test_pool().await;
+        let s = create_session(&pool, "S", None, None, None).await.unwrap();
+        let id = translated(&pool, s, "hola").await;
+
+        let outcome = grade_review(&pool, id, Grade::Good).await.unwrap();
+        assert_eq!(outcome, GradeOutcome { interval_days: 1, due_on: local_date(&pool, 1).await });
+        assert!(due_ids(&pool, None).await.is_empty());
+        assert_eq!(count_due_reviews(&pool, None).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn again_keeps_the_phrase_due_today() {
+        let pool = test_pool().await;
+        let s = create_session(&pool, "S", None, None, None).await.unwrap();
+        let id = translated(&pool, s, "hola").await;
+
+        let outcome = grade_review(&pool, id, Grade::Again).await.unwrap();
+        assert_eq!(outcome, GradeOutcome { interval_days: 0, due_on: local_date(&pool, 0).await });
+        let due = get_due_reviews(&pool, None, None).await.unwrap();
+        assert_eq!(due.len(), 1);
+        assert!(!due[0].is_new);
+        assert_eq!(due[0].next_intervals[2], 1, "relearning with Good waits one day");
+    }
+
+    #[tokio::test]
+    async fn successive_reviews_build_on_the_stored_state() {
+        let pool = test_pool().await;
+        let s = create_session(&pool, "S", None, None, None).await.unwrap();
+        let id = translated(&pool, s, "hola").await;
+        grade_review(&pool, id, Grade::Good).await.unwrap();
+        // Pretend the day came: the next Good waits 6 days.
+        sqlx::query("UPDATE reviews SET due_on = '2000-01-01'").execute(&pool).await.unwrap();
+        assert_eq!(get_due_reviews(&pool, None, None).await.unwrap()[0].next_intervals, [0, 2, 6, 8]);
+        assert_eq!(grade_review(&pool, id, Grade::Good).await.unwrap().interval_days, 6);
+    }
+
+    #[tokio::test]
+    async fn overdue_reviews_come_before_new_phrases() {
+        let pool = test_pool().await;
+        let s = create_session(&pool, "S", None, None, None).await.unwrap();
+        let new = translated(&pool, s, "new").await;
+        let late = translated(&pool, s, "late").await;
+        let later = translated(&pool, s, "later").await;
+        grade_review(&pool, late, Grade::Good).await.unwrap();
+        grade_review(&pool, later, Grade::Good).await.unwrap();
+        sqlx::query("UPDATE reviews SET due_on = '2000-01-05' WHERE phrase_id = ?").bind(late).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE reviews SET due_on = '2000-01-01' WHERE phrase_id = ?").bind(later).execute(&pool).await.unwrap();
+
+        assert_eq!(due_ids(&pool, None).await, vec![later, late, new]);
+    }
+
+    #[tokio::test]
+    async fn editing_a_phrase_restarts_its_review_and_deleting_removes_it() {
+        let pool = test_pool().await;
+        let s = create_session(&pool, "S", None, None, None).await.unwrap();
+        let id = translated(&pool, s, "helo").await;
+        grade_review(&pool, id, Grade::Easy).await.unwrap();
+
+        update_phrase(&pool, id, "hello", None).await.unwrap();
+        save_translation(&pool, id, "ES", "hola").await.unwrap();
+        let due = get_due_reviews(&pool, None, None).await.unwrap();
+        assert!(due[0].is_new, "the edited phrase is new again");
+
+        grade_review(&pool, id, Grade::Good).await.unwrap();
+        delete_phrase(&pool, id).await.unwrap();
+        let rows = sqlx::query_as::<_, (i64,)>("SELECT COUNT(*) FROM reviews").fetch_one(&pool).await.unwrap().0;
+        assert_eq!(rows, 0);
+    }
+
+    #[tokio::test]
+    async fn grading_a_missing_phrase_fails() {
+        let pool = test_pool().await;
+        assert!(grade_review(&pool, 9999, Grade::Good).await.unwrap_err().contains("not found"));
     }
 
     #[tokio::test]
